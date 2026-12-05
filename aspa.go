@@ -2,7 +2,7 @@
 
 package main
 
-// aspa.go : ASPA (AS Provider Authorization, draft-ietf-sidrops-aspa-profile-31, 11-18 대조)
+// aspa.go : ASPA (AS Provider Authorization, draft-ietf-sidrops-aspa-profile-32, 12-05 대조 (-31 과 규칙 같음))
 //
 // "고객 AS 의 상위 (provider) AS 는 이것들뿐" 이라는 서명 객체 (.asa).
 // 라우터는 AS_PATH 의 각 고객 -> provider 관계를 이것으로 확인 (route leak 검출).

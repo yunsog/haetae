@@ -34,6 +34,8 @@ type histRun struct {
 	Reason      string         `json:"reason,omitempty"`
 	Serial      uint32         `json:"serial"`
 	VRPs        int            `json:"vrps"`
+	VRPsV4      int            `json:"vrps_v4"` // 11-22 전 줄에는 없음 (0)
+	VRPsV6      int            `json:"vrps_v6"`
 	VAPs        int            `json:"vaps"`
 	Keys        int            `json:"router_keys"`
 	Announced   int            `json:"announced"`
@@ -159,6 +161,7 @@ func (d *daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	d.st.mu.RUnlock()
 	d.mu.Lock()
 	last, lastOK, runs, rtrOpen, view, started, handovers := d.last, d.lastOK, d.runs, d.rtrOpen, d.view, d.started, d.ho.Count
+	slurmErr := d.slurmErr
 	repos := d.repos // 회차마다 새 조각으로 바꿈 (고쳐 쓰지 않음) -> 잠금을 푼 뒤 읽어도 됨
 	notApplied := maps.Clone(d.notApplied)
 	d.mu.Unlock()
@@ -174,12 +177,19 @@ func (d *daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	for _, k := range sortedKeys(notApplied) {
 		sample(bw, "haetae_runs_not_applied_total", map[string]string{"reason": k}, float64(notApplied[k]))
 	}
+	if d.c().SLURM != "" {
+		metric(bw, "haetae_slurm_error", "last run could not read the SLURM file (1/0). 1 = the last good SLURM is still used, or the run was not applied when there is none", "gauge", nil, b2f(slurmErr != ""))
+	}
 	metric(bw, "haetae_rtr_open", "RTR listener open (1/0)", "gauge", nil, b2f(rtrOpen))
 	if age := d.dataAge(); age >= 0 {
 		metric(bw, "haetae_data_age_seconds", "Age of the served set (since validation)", "gauge", nil, age.Seconds())
 	}
 	if cur != nil {
 		metric(bw, "haetae_vrps", "VRPs served (unique, RTR)", "gauge", nil, float64(len(cur.VRPs)))
+		v4, v6 := cur.families()
+		head(bw, "haetae_vrps_by_family", "VRPs served by address family", "gauge")
+		sample(bw, "haetae_vrps_by_family", map[string]string{"family": "ipv4"}, float64(v4))
+		sample(bw, "haetae_vrps_by_family", map[string]string{"family": "ipv6"}, float64(v6))
 		metric(bw, "haetae_vaps", "ASPA customers served", "gauge", nil, float64(len(cur.ASPAs)))
 		metric(bw, "haetae_router_keys", "router keys served", "gauge", nil, float64(len(cur.Keys)))
 		metric(bw, "haetae_data_timestamp_seconds", "validation time of served data (epoch)", "gauge", nil, float64(cur.Built.Unix()))

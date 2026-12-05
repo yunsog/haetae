@@ -1,5 +1,54 @@
 # Changes
 
+## 0.5.0 (2026-12-06)
+
+### New
+
+- SLURM: an unknown key (a typo such as `asm` for `asn`) and a missing `asn`
+  in an assertion are errors now; before, the typo was ignored and the filter
+  became wider or an AS0 VRP was added. A BGPsec assertion must carry a P-256
+  SubjectPublicKeyInfo whose SHA-1 is the SKI. When the file is broken, the
+  last SLURM that was applied keeps being used and the cycle runs as usual
+  (before, the whole cycle, including new RPKI data, was skipped); only right
+  after a restart, with no good SLURM in memory, is the cycle not applied.
+  `haetae -slurm-check FILE` checks one file; reload reads a new `paths.slurm`
+  once; the metric `haetae_slurm_error`; `deploy/slurm.json.example` is a file to
+  keep configured (three example filters on documentation addresses, no real
+  effect) and `deploy/slurm.json.sample` shows every entry type.
+- SIGUSR1 ends the wait between cycles and starts the next cycle at once
+  (`sudo systemctl kill -s USR1 --kill-whom=main haetae`).
+- Profile checks, warnings only (nothing is rejected yet): resources not in
+  canonical form (RFC 3779), `inherit` in a ROA EE certificate (RFC 9582) or
+  missing in a GBR EE certificate (RFC 6493), EKU in an object EE certificate,
+  `authorityCertIssuer` / serial in the AKI, `reasons` / `cRLIssuer` in the
+  CRLDP, critical AKI / CRLDP / AIA / SIA extensions (RFC 6487), and an SIA in a
+  BGPsec router certificate (RFC 8209). They are counted as `warn: profile: ...`.
+  Four cases the RFCs leave open are counted too (extra name attributes, an AS
+  range with min equal to max, a TAK key that is not RSA 2048, a manifest EE
+  CRLDP that is not the CA's CRL).
+- Paged lists: `GET /api/v1/vrps` (filter by `as`, `prefix` with `match` =
+  `exact`, `lspec`, `mspec` or `any`), `GET /api/v1/aspas` (`as` as customer
+  or provider) and `GET /api/v1/router-keys` (`as`, `ski`), with `limit` (up
+  to 1000) and `offset`. Answers carry `session`, `serial` and `total`; the
+  order is that of the full `/json-delta` and is fixed within a serial, and a
+  `serial` parameter that is no longer current gives 409. Public clients may
+  call each path once a second.
+- The object list (`/api/v1/objects`, `objects.jsonl`) gives valid TA, CA and
+  router certificates their identifiers in `summary`: `ski`, `aki`, `serial`
+  and `spki_sha256`.
+- VRP counts by address family: `vrps_v4` and `vrps_v6` in the status (also
+  in `last_run` and the run history), `last_run.vrps_per_ta_v4` and
+  `vrps_per_ta_v6`, and the metric `haetae_vrps_by_family{family}`.
+- Per-TA counts in the status `last_run`: `aspas_per_ta`,
+  `router_keys_per_ta` and `cas_per_ta` (valid CA certificates).
+
+### Fixes
+
+- The warning `manifest filename changed` identifies a CA by its public key
+  and issuer (AKI). With the public key alone, a certificate from another
+  issuer that carries the same key and points to another manifest name gave a
+  false warning in every cycle.
+
 ## 0.4.0 (2026-11-20)
 
 ### License

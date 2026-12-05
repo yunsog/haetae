@@ -18,6 +18,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"fmt"
 	"strings"
@@ -64,8 +65,9 @@ type rpkiCert struct {
 	X509 *x509.Certificate
 	Kind certKind
 
-	SKI, AKI []byte // 키 식별자 (AKI 는 TA 면 없을 수 있음)
-	SKIBad   bool   // SKI 가 공개 키의 SHA-1 이 아님 (RFC 6487 4.8.2). 지금은 경고만 (11-02, 거부는 보류)
+	SKI, AKI []byte   // 키 식별자 (AKI 는 TA 면 없을 수 있음)
+	Warns    []string // RFC 6487 프로파일과 다른 점 (거부는 아니고 경고만, validator.warnCert 가 로그 / 개수로)
+	SKIBad   bool     // SKI 가 공개 키의 SHA-1 이 아님 (RFC 6487 4.8.2). 지금은 경고만 (11-02, 거부는 보류)
 
 	// SIA (Subject Information Access)
 	CARepository string // CA : rsync://.../ (publication point 폴더)
@@ -120,6 +122,8 @@ func parseCertOpt(der []byte, wantEE, eeNoSIA bool) (*rpkiCert, error) {
 			c.SKI = x.SubjectKeyId
 		case id.Equal(oidExtAKI):
 			c.AKI = x.AuthorityKeyId
+			c.noteCritical(e, "AKI")
+			c.checkAKIFields(e.Value)
 		case id.Equal(oidExtKeyUsage):
 			if !e.Critical {
 				return nil, fmt.Errorf("keyUsage not critical")
@@ -134,6 +138,8 @@ func parseCertOpt(der []byte, wantEE, eeNoSIA bool) (*rpkiCert, error) {
 			if err := c.parseCRLDP(x); err != nil {
 				return nil, err
 			}
+			c.noteCritical(e, "CRLDP")
+			c.checkCRLDPFields(e.Value)
 		case id.Equal(oidExtPolicies):
 			if !e.Critical {
 				return nil, fmt.Errorf("certificatePolicies not critical")
@@ -143,11 +149,13 @@ func parseCertOpt(der []byte, wantEE, eeNoSIA bool) (*rpkiCert, error) {
 			if err := c.parseAIA(e.Value); err != nil {
 				return nil, err
 			}
+			c.noteCritical(e, "AIA")
 		case id.Equal(oidExtSIA):
 			sia = true
 			if err := c.parseSIA(e.Value); err != nil {
 				return nil, err
 			}
+			c.noteCritical(e, "SIA")
 		case id.Equal(oidExtIPAddr):
 			if !e.Critical {
 				return nil, fmt.Errorf("IP resources not critical")
@@ -179,6 +187,8 @@ func parseCertOpt(der []byte, wantEE, eeNoSIA bool) (*rpkiCert, error) {
 		return nil, fmt.Errorf("SKI missing or not 20 bytes")
 	}
 	c.SKIBad = !skiMatchesKey(x)
+	c.checkName(x.RawSubject, "subject")
+	c.checkName(x.RawIssuer, "issuer")
 	if c.AKI != nil && len(c.AKI) != 20 {
 		return nil, fmt.Errorf("AKI not 20 bytes")
 	}
@@ -223,6 +233,7 @@ func parseCertOpt(der []byte, wantEE, eeNoSIA bool) (*rpkiCert, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.checkProfileWarns(sia)
 	if !c.SelfSigned || c.Kind != kindCA {
 		// TA 가 아니면 부모를 가리키는 것이 있어야 함
 		if c.AKI == nil || c.CRLDP == "" || c.CAIssuers == "" {
@@ -513,4 +524,129 @@ func skiMatchesKey(x *x509.Certificate) bool {
 	}
 	h := sha1.Sum(spki.PublicKey.Bytes)
 	return bytes.Equal(h[:], x.SubjectKeyId)
+}
+
+// ---- RFC 6487 / 8209 프로파일과 다른 점 (경고만, 11-23 이후 C 항목) ----
+
+// note : 프로파일과 다른 점 하나를 기록
+func (c *rpkiCert) note(what string) {
+	c.Warns = append(c.Warns, what)
+}
+
+// noteCritical : 이 확장은 non-critical 이어야 함 (RFC 6487 4.8.3 / 4.8.6 / 4.8.7 / 4.8.8)
+func (c *rpkiCert) noteCritical(e pkix.Extension, name string) {
+	if e.Critical {
+		c.note(name + " extension marked critical (RFC 6487 4.8)")
+	}
+}
+
+// checkAKIFields : AKI 에 keyIdentifier [0] 만 있어야 함 (authorityCertIssuer [1] / authorityCertSerialNumber [2] 금지, RFC 6487 4.8.3).
+// crypto/x509 는 keyIdentifier 만 보여 주므로 원시 DER 를 봄
+func (c *rpkiCert) checkAKIFields(der []byte) {
+	top, err := derOne(der)
+	if err != nil {
+		return
+	}
+	kids, err := derChildren(top, 8)
+	if err != nil {
+		return
+	}
+	for _, k := range kids {
+		if !k.isCtx(0) {
+			c.note("AKI with authorityCertIssuer / authorityCertSerialNumber (RFC 6487 4.8.3)")
+			return
+		}
+	}
+}
+
+// checkCRLDPFields : DistributionPoint 에 reasons [1] / cRLIssuer [2] 가 없어야 함 (RFC 6487 4.8.6)
+func (c *rpkiCert) checkCRLDPFields(der []byte) {
+	top, err := derOne(der)
+	if err != nil {
+		return
+	}
+	dps, err := derChildren(top, 8)
+	if err != nil {
+		return
+	}
+	for _, dp := range dps {
+		kids, err := derChildren(dp, 8)
+		if err != nil {
+			return
+		}
+		for _, k := range kids {
+			if k.isCtx(1) {
+				c.note("CRLDP with reasons (RFC 6487 4.8.6)")
+			}
+			if k.isCtx(2) {
+				c.note("CRLDP with cRLIssuer (RFC 6487 4.8.6)")
+			}
+		}
+	}
+}
+
+// checkProfileWarns : 종류가 정해진 뒤의 항목 (EKU, 라우터 SIA, 자원 정규 형식)
+func (c *rpkiCert) checkProfileWarns(sia bool) {
+	x := c.X509
+	// EKU : CA 는 이미 거부. 서명 객체 EE 도 금지 (RFC 6487 4.8.5). 라우터 인증서는 EKU 필수 (RFC 8209)
+	if c.Kind == kindEE && (len(x.ExtKeyUsage) > 0 || len(x.UnknownExtKeyUsage) > 0) {
+		c.note("EE certificate with extendedKeyUsage (RFC 6487 4.8.5)")
+	}
+	if c.Kind == kindRouter && sia {
+		c.note("BGPsec router certificate with SIA (RFC 8209 3.1.3.3)")
+	}
+	if c.IPs.NonCanon != "" {
+		c.note("IP resources not canonical: " + c.IPs.NonCanon)
+	}
+	if c.ASs.MinEqMax {
+		c.note("AS range with min == max")
+	}
+	if c.ASs.NonCanon != "" {
+		c.note("AS resources not canonical: " + c.ASs.NonCanon)
+	}
+}
+
+// checkName : subject / issuer 이름은 CommonName 하나 + serialNumber 최대 하나 (RFC 6487 4.4 / 4.5).
+// 다른 속성을 금지한다는 말은 RFC 에 없음 -> 경고만 (원시 DER 로 속성 종류를 셈)
+func (c *rpkiCert) checkName(raw []byte, which string) {
+	top, err := derOne(raw)
+	if err != nil {
+		return
+	}
+	rdns, err := derChildren(top, 32)
+	if err != nil {
+		return
+	}
+	var cn, serial, other int
+	for _, rdn := range rdns {
+		atvs, err := derChildren(rdn, 32)
+		if err != nil {
+			return
+		}
+		for _, atv := range atvs {
+			f, err := derChildren(atv, 2)
+			if err != nil || len(f) != 2 {
+				return
+			}
+			oid, err := derOIDOf(f[0])
+			switch {
+			case err != nil:
+				other++
+			case oid.Equal(asn1.ObjectIdentifier{2, 5, 4, 3}):
+				cn++
+			case oid.Equal(asn1.ObjectIdentifier{2, 5, 4, 5}):
+				serial++
+			default:
+				other++
+			}
+		}
+	}
+	switch {
+	case cn != 1:
+		c.note(which + " name without exactly one CommonName (RFC 6487 4.4)")
+	case serial > 1:
+		c.note(which + " name with more than one serialNumber (RFC 6487 4.4)")
+	case other > 0:
+		c.note(which + " name with other attributes (RFC 6487 4.4 does not forbid)")
+	}
 }

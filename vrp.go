@@ -63,6 +63,9 @@ type payloadSet struct {
 
 	asnOnce sync.Once
 	asnIdx  map[uint32][]int32 // ASN -> Full 의 위치 (Full 순서 그대로, /api/v1/as 조회용, 처음 쓸 때 만듦)
+
+	famOnce sync.Once
+	v4, v6  int // 주소 체계별 VRP 수 (RTR 기준 = VRPs, 처음 쓸 때 셈)
 }
 
 // slurmCounts : SLURM 적용 수
@@ -135,19 +138,39 @@ func (p *payloadSet) index() map[netip.Prefix][]rtrVRP {
 	return p.idx
 }
 
+// families : 주소 체계별 VRP 수 (IPv4, IPv6). 합 = len(VRPs). 집합은 만든 뒤 바뀌지 않으므로 한 번만 셈
+func (p *payloadSet) families() (v4, v6 int) {
+	p.famOnce.Do(func() {
+		for v := range p.VRPs {
+			if v.Prefix.Addr().Is4() {
+				p.v4++
+			} else {
+				p.v6++
+			}
+		}
+	})
+	return p.v4, p.v6
+}
+
 // byASN : 이 ASN 의 VRP (Full 순서). 전에는 요청마다 Full (약 100 만) 을 다 훑음 (11-05 검토 15)
 func (p *payloadSet) byASN(asn uint32) []vrpKey {
+	pos := p.asnPos(asn)
+	out := make([]vrpKey, 0, len(pos))
+	for _, i := range pos {
+		out = append(out, p.Full[i])
+	}
+	return out
+}
+
+// asnPos : 이 ASN 의 VRP 가 Full 에서 있는 위치 (오름차순, 읽기만. /api/v1/vrps 의 쪽 나누기)
+func (p *payloadSet) asnPos(asn uint32) []int32 {
 	p.asnOnce.Do(func() {
 		p.asnIdx = map[uint32][]int32{}
 		for i, k := range p.Full {
 			p.asnIdx[k.ASN] = append(p.asnIdx[k.ASN], int32(i))
 		}
 	})
-	out := make([]vrpKey, 0, len(p.asnIdx[asn]))
-	for _, i := range p.asnIdx[asn] {
-		out = append(out, p.Full[i])
-	}
-	return out
+	return p.asnIdx[asn]
 }
 
 // delta : serial 하나만큼의 변화

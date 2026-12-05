@@ -185,6 +185,7 @@ func (f *fetcher) addBytes(n int64) { f.bytes.Add(n) }
 func (f *fetcher) addRsync()        { f.rsyncs.Add(1) }
 
 func (f *fetcher) record(s repoStatus) {
+	s.Error = publicMsg(s.Error, f.CacheDir) // repos.json / 상태 API 로 나감
 	f.mu.Lock()
 	f.status = append(f.status, s)
 	f.mu.Unlock()

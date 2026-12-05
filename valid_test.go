@@ -192,4 +192,66 @@ func TestNoteMftName(t *testing.T) {
 	if ex := v2.warnEx[strings.TrimPrefix(what, "warn: ")]; len(ex) != 1 || ex[0] != "rsync://h/repo/a.mft -> rsync://h/repo/a2.mft" {
 		t.Errorf("example %v", ex)
 	}
+
+	// 같은 공개 키, 다른 발급자 (AKI) = 다른 CA : 남의 키를 넣은 가짜가 다른 이름을 가리켜도 경고 없음
+	fake := validCert("a", "", "rsync://h/fake/other.mft")
+	fake.AKI = []byte("attacker")
+	v3 := newValidator("", time.Now(), 1)
+	v3.PrevMftNames = v2.mftNames
+	v3.noteMftName(fake)
+	v3.noteMftName(validCert("a", "", "rsync://h/repo/a2.mft"))
+	if v3.count[what] != 0 {
+		t.Errorf("fake with another issuer warned %d times", v3.count[what])
+	}
+	v4 := newValidator("", time.Now(), 1)
+	v4.PrevMftNames = v3.mftNames
+	v4.noteMftName(validCert("a", "", "rsync://h/repo/a2.mft"))
+	v4.noteMftName(fake)
+	if v4.count[what] != 0 {
+		t.Errorf("next cycle warned %d times", v4.count[what])
+	}
+}
+
+// 거부 객체도 파싱이 됐으면 유효 기간 / sha256 / summary 를 남김 (11-21 장승 요청)
+func TestRejectKeepsParsed(t *testing.T) {
+	v := newValidator("", time.Now(), 1)
+	ctx := &caCtx{URI: "rsync://h/ca.cer", TA: "test"}
+	bad := errors.New("certificate is not yet valid")
+
+	b, err := os.ReadFile("testdata/seed/a.roa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roa, err := parseROA(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.rejectSigned(ctx, mftEntry{URI: "rsync://h/a.roa", Data: b}, "roa", bad, roa.signedObject, roa, nil)
+	// 파싱 실패 = 지금처럼 기간 / summary 없음 (sha256 은 파일이 있어 남음)
+	v.rejectSigned(ctx, mftEntry{URI: "rsync://h/x.roa", Data: []byte{1}}, "roa", bad, nil, nil, nil)
+
+	cb, err := os.ReadFile("testdata/seed/ca.cer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := parseCert(cb, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.rejectCert("rsync://h/ca2.cer", "test", ctx.URI, bad, c, cb, "", nil)
+
+	o := v.objects[0]
+	m, _ := o.Summary.(map[string]any)
+	if o.Status != "rejected" || o.NotBefore.IsZero() || !o.NotAfter.Equal(roa.EE.X509.NotAfter) || o.SHA256 == "" ||
+		m == nil || m["asn"] != roa.ASN || len(objASNs(&o)) != 1 {
+		t.Errorf("roa: %+v", o)
+	}
+	if o := v.objects[1]; !o.NotAfter.IsZero() || o.Summary != nil || o.SHA256 == "" {
+		t.Errorf("unparsed roa: %+v", o)
+	}
+	o = v.objects[2]
+	m, _ = o.Summary.(map[string]any)
+	if o.NotAfter.IsZero() || m == nil || m["kind"] != "CA" || m["ski"] == nil || m["repository"] == nil {
+		t.Errorf("cer: %+v", o)
+	}
 }

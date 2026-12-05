@@ -9,7 +9,7 @@ result to routers over RTR and to other systems over an HTTP API.
 The name comes from the *haetae* (해태), a mythical guardian in Korean tradition
 that tells right from wrong. This one checks whether a route is telling the truth.
 
-Haetae 0.4.0 runs in a test deployment alongside other RPs, serving a test router
+Haetae 0.5.0 runs in a test deployment alongside other RPs, serving a test router
 over RTR. It is new software: please run it next to an established RP and compare
 before relying on it.
 
@@ -40,7 +40,7 @@ are identical to those of rpki-client 9.9.
   copy as fallback (RFC 9286 section 6.7). Optional TA constraints
   (draft-ietf-sidrops-constraining-rpki-trust-anchors, off by default).
 - **RTR** : RFC 8210 version 1 (with version 0 negotiation and Router Key PDUs)
-  and version 2 (ASPA PDUs, draft-ietf-sidrops-8210bis-29). Session and serial are
+  and version 2 (ASPA PDUs, draft-ietf-sidrops-8210bis-31). Session and serial are
   kept across restarts. Transport security : TCP-MD5, TCP-AO, TLS, SSH subsystem.
 - **HTTP API** : rpki-client style JSON, CSV, CCR (`rpki.ccr`,
   draft-ietf-sidrops-rpki-ccr), Routinator style `json-delta`,
@@ -55,8 +55,8 @@ are identical to those of rpki-client 9.9.
   RTR pauses for about 2 seconds.
 - **No dependencies** : Go standard library only.
 
-Drafts followed (revision checked against the code on 2026-11-18):
-draft-ietf-sidrops-8210bis-29, aspa-profile-31, aspa-verification-29,
+Drafts followed (revisions as of 2026-12-05; checked against the code on 2026-11-18, later revisions compared by their changes only):
+draft-ietf-sidrops-8210bis-31, aspa-profile-32, aspa-verification-32,
 rpki-ccr-11, rpki-prefixlist-05, aspa-slurm-04,
 constraining-rpki-trust-anchors-02 and prefer-rrdp-02 (all `draft-ietf-sidrops-`).
 
@@ -75,10 +75,10 @@ Each [release](https://github.com/yunsog/haetae/releases) has static Linux
 binaries for amd64 and arm64 (no dependencies, the TALs are built in):
 
 ```
-curl -LO https://github.com/yunsog/haetae/releases/download/v0.4.0/haetae-0.4.0-linux-amd64
-curl -LO https://github.com/yunsog/haetae/releases/download/v0.4.0/SHA256SUMS
+curl -LO https://github.com/yunsog/haetae/releases/download/v0.5.0/haetae-0.5.0-linux-amd64
+curl -LO https://github.com/yunsog/haetae/releases/download/v0.5.0/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
-install -m 755 haetae-0.4.0-linux-amd64 haetae
+install -m 755 haetae-0.5.0-linux-amd64 haetae
 ```
 
 Haetae uses the `rsync` command as a fallback when RRDP fails (or set
@@ -120,7 +120,7 @@ For a systemd installation see `deploy/haetae.service`,
 - [API guide](docs/api.md) : HTTP API and RTR
 - [Trust anchors](tals/README.md)
 - [Changes](CHANGELOG.md)
-- Introduction slides : [English](docs/haetae_v0.4_en.pdf), [Korean](docs/haetae_v0.4_ko.pdf)
+- Introduction slides : [English](docs/haetae_en.pdf), [Korean](docs/haetae_ko.pdf)
 
 Source code comments, command line help and some log messages are in Korean.
 

@@ -2,7 +2,7 @@
 
 package main
 
-// aspa_verify.go : ASPA 경로 검증 (draft-ietf-sidrops-aspa-verification-29, 2026-10, 5.3 ~ 5.6 절)
+// aspa_verify.go : ASPA 경로 검증 (draft-ietf-sidrops-aspa-verification-32, 12-05 대조 (-29 와 알고리즘 같음), 5.3 ~ 5.6 절)
 //
 // 라우터가 할 일을 RP 쪽에서 미리 해 보는 조회용 (사람이 경로 하나를 넣어 보는 화면, 라우터 결과와 비교).
 //   GET  /api/v1/aspa/verify?path=<AS_PATH>[&neighbor=<AS>]   경로 하나, 쌍마다 판정까지

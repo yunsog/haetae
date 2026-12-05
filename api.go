@@ -8,7 +8,7 @@ package main
 //   /json /csv /objects.jsonl /rejects.txt /repos.json   마지막 출력 파일 그대로 (E1, E6)
 //   /api/v1/validity/<AS>/<prefix>  경로 검증 (RFC 6811, Routinator 호환 모양, E2)
 //   /api/v1/vrps/delta?serial=N[&session=S]  N 이후 바뀐 VRP (받아 가는 시스템용, E5). 기록 없거나 session 이 다르면 reset=true
-//   나머지 조회 API 는 api_query.go, /api/v1/history /metrics 는 history.go
+//   나머지 조회 API 는 api_query.go, 쪽 목록 (vrps / aspas / router-keys) 은 api_list.go, /api/v1/history /metrics 는 history.go
 // 형식은 docs/api.md 와 같게 유지 (바꾸면 문서 먼저). 쓰기 기능 없음 (모두 GET, 조회만)
 
 import (
@@ -60,6 +60,9 @@ func (d *daemon) apiHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/aspa/verify", d.handleASPAVerify)
 	mux.HandleFunc("GET /api/v1/as/{as}", d.handleAS)
 	mux.HandleFunc("GET /api/v1/prefix/{prefix...}", d.handlePrefix)
+	mux.HandleFunc("GET /api/v1/vrps", d.handleVRPList) // 쪽 목록 (api_list.go)
+	mux.HandleFunc("GET /api/v1/aspas", d.handleASPAList)
+	mux.HandleFunc("GET /api/v1/router-keys", d.handleRouterKeyList)
 	mux.HandleFunc("GET /json-delta", d.handleJSONDelta)
 	mux.HandleFunc("GET /jsonext", d.handleJSONExt) // 무거운 조사용 : -jsonext 로 켤 때만, 끄면 404 (reload 로 바뀜)
 	mux.HandleFunc("GET /api/v1/objects", d.handleObjects)
@@ -135,6 +138,7 @@ func (d *daemon) statusData(public bool) map[string]any {
 	}
 	if cur != nil {
 		m["vrps"], m["vaps"], m["router_keys"] = len(cur.VRPs), len(cur.ASPAs), len(cur.Keys)
+		m["vrps_v4"], m["vrps_v6"] = cur.families()
 		m["data_time"] = cur.Built
 	}
 	if d.rtr != nil {
@@ -181,7 +185,7 @@ func (d *daemon) handleStatusTextPublic(w http.ResponseWriter, r *http.Request) 
 
 func writeStatusText(w http.ResponseWriter, m map[string]any) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	keys := []string{"version", "started", "session", "serial", "data_time", "set_updated", "last_applied", "runs", "vrps", "vaps", "router_keys", "unsafe_vrps", "rtr_open", "mem_mb"}
+	keys := []string{"version", "started", "session", "serial", "data_time", "set_updated", "last_applied", "runs", "vrps", "vrps_v4", "vrps_v6", "vaps", "router_keys", "unsafe_vrps", "rtr_open", "mem_mb"}
 	for _, k := range keys {
 		if v, ok := m[k]; ok {
 			if t, ok := v.(time.Time); ok {

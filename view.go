@@ -319,3 +319,28 @@ func (q *queryView) repoOf(notify, repository string) string {
 	}
 	return ""
 }
+
+// countsPerTA : TA 별 ASPA / 라우터 키 / 유효 CA 인증서 수 (상태 API last_run, 장승 요청 11-22).
+// 값이 0 인 TA 도 키를 넣음 (TA 목록은 세 map 이 같음)
+func (v *validator) countsPerTA(tas []string) (aspas, keys, cas map[string]int) {
+	aspas, keys, cas = map[string]int{}, map[string]int{}, map[string]int{}
+	for _, ta := range tas {
+		aspas[ta], keys[ta], cas[ta] = 0, 0, 0
+	}
+	for k := range v.aspas {
+		aspas[k.TA]++
+	}
+	for i := range v.rkeys {
+		keys[v.rkeys[i].TA]++
+	}
+	for i := range v.objects {
+		o := &v.objects[i]
+		if o.Type != "cer" || o.Status != "valid" {
+			continue
+		}
+		if m, _ := o.Summary.(map[string]any); m["kind"] == "CA" {
+			cas[o.TA]++
+		}
+	}
+	return
+}

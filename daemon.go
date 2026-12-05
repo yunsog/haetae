@@ -80,24 +80,31 @@ type daemonConfig struct {
 
 // runInfo : 한 회차 결과 (상태 API)
 type runInfo struct {
-	Start     time.Time      `json:"start"`
-	Duration  string         `json:"duration"`
-	DurationS float64        `json:"duration_s"`
-	Applied   bool           `json:"applied"` // 새 집합으로 바꿨는지
-	Reason    string         `json:"reason,omitempty"`
-	VRPs      int            `json:"vrps"`
-	VAPs      int            `json:"vaps"`
-	Keys      int            `json:"router_keys"`
-	PerTA     map[string]int `json:"vrps_per_ta"`
-	FailedTA  []string       `json:"failed_tas,omitempty"`
-	Counts    map[string]int `json:"counts"`
-	Repos     map[string]int `json:"repos"`
-	Announced int            `json:"announced"`
-	Withdrawn int            `json:"withdrawn"`
-	MB        int64          `json:"downloaded_mb"`
-	Bytes     int64          `json:"downloaded_bytes"` // 원값 (MB 는 반올림, 11-02)
-	Unsafe    int            `json:"unsafe_vrps"`
-	MemMB     int64          `json:"mem_mb,omitempty"` // 공개 쪽 상태에서는 0 (빠짐)
+	Start      time.Time      `json:"start"`
+	Duration   string         `json:"duration"`
+	DurationS  float64        `json:"duration_s"`
+	Applied    bool           `json:"applied"` // 새 집합으로 바꿨는지
+	Reason     string         `json:"reason,omitempty"`
+	VRPs       int            `json:"vrps"`
+	VRPsV4     int            `json:"vrps_v4"` // VRPs 중 IPv4 (장승 요청 11-22)
+	VRPsV6     int            `json:"vrps_v6"`
+	VAPs       int            `json:"vaps"`
+	Keys       int            `json:"router_keys"`
+	PerTA      map[string]int `json:"vrps_per_ta"`
+	PerTAV4    map[string]int `json:"vrps_per_ta_v4"` // vrps_per_ta 를 주소 체계로 나눔 (같은 키, slurm 포함)
+	PerTAV6    map[string]int `json:"vrps_per_ta_v6"`
+	ASPAsPerTA map[string]int `json:"aspas_per_ta"`       // TA 별 ASPA (고객 AS 마다 하나, 같은 고객이 TA 둘이면 둘, SLURM 제외. 장승 요청 11-22)
+	KeysPerTA  map[string]int `json:"router_keys_per_ta"` // TA 별 라우터 키
+	CAsPerTA   map[string]int `json:"cas_per_ta"`         // TA 별 유효 CA 인증서 (TA 자신 뺌)
+	FailedTA   []string       `json:"failed_tas,omitempty"`
+	Counts     map[string]int `json:"counts"`
+	Repos      map[string]int `json:"repos"`
+	Announced  int            `json:"announced"`
+	Withdrawn  int            `json:"withdrawn"`
+	MB         int64          `json:"downloaded_mb"`
+	Bytes      int64          `json:"downloaded_bytes"` // 원값 (MB 는 반올림, 11-02)
+	Unsafe     int            `json:"unsafe_vrps"`
+	MemMB      int64          `json:"mem_mb,omitempty"` // 공개 쪽 상태에서는 0 (빠짐)
 }
 
 // taInfo : TA 이름과 인증서 URI (CA 트리 조회의 시작점)
@@ -157,6 +164,7 @@ type daemon struct {
 	confAt    time.Time // 마지막으로 설정을 읽은 시각 (시작 / reload)
 
 	// 판 올리기 (handover.go)
+	runNow chan struct{} // SIGUSR1 = 기다리지 않고 다음 회차를 바로 시작 (SLURM 을 고친 뒤 등, 12-05). 이미 하나 쌓여 있으면 더 쌓지 않음
 	gate   chan struct{} // 회차 하나 = 이 자리 하나. 판 올리기는 이것을 잡아 돌던 회차가 끝나길 기다림
 	exe    string        // 시작 때의 실행 파일 경로 (새 판이 같은 경로에 깔림)
 	upBusy atomic.Bool
@@ -202,6 +210,7 @@ func runDaemon(cfg daemonConfig, once bool, resume string) int {
 		}
 	}
 	usr2 := upgradeSignal()
+	usr1 := runNowSignal() // 등록 전 USR1 도 Go 기본 동작 = 프로세스 끝이라 시작 직후에
 	var hs *handoverState
 	if resume != "" {
 		var err error
@@ -247,7 +256,7 @@ func runDaemon(cfg daemonConfig, once bool, resume string) int {
 	}
 
 	d := &daemon{cfg: cfg, st: &store{}, started: time.Now(), confPath: cfg.ConfPath, confAt: time.Now(), lockFile: lf,
-		gate: make(chan struct{}, 1)}
+		gate: make(chan struct{}, 1), runNow: make(chan struct{}, 1)}
 	d.exe, _ = os.Executable()
 	d.live.Store(&cfg)
 	if d.fetch, err = newFetcher(cfg.CacheDir, cfg.FetchJobs); err != nil {
@@ -350,6 +359,7 @@ func runDaemon(cfg daemonConfig, once bool, resume string) int {
 	go d.watchStale()       // 묵은 데이터 경보 / RTR 닫기
 	go d.watchdog()         // systemd WatchdogSec
 	go d.watchUpgrade(usr2) // 판 올리기 (SIGUSR2, handover.go)
+	go d.watchRunNow(usr1)  // 지금 회차 시작 (SIGUSR1)
 	sdNotify("READY=1")     // Type=notify : 듣기 소켓을 연 뒤 (직전 집합이 있으면 RTR 도)
 	if hs != nil {
 		hs.resumed(d)
@@ -367,7 +377,11 @@ func runDaemon(cfg daemonConfig, once bool, resume string) int {
 		d.cycle()
 		<-d.gate
 		if wait := d.c().Interval - time.Since(start); wait > 0 {
-			time.Sleep(wait)
+			select {
+			case <-time.After(wait):
+			case <-d.runNow:
+				log.Printf("run now (SIGUSR1), next run starts %s early", wait.Round(time.Second))
+			}
 		}
 	}
 }
@@ -502,18 +516,28 @@ func (d *daemon) cycle() {
 		tas = append(tas, taInfo{t.Name, t.rsyncURI()})
 	}
 	var slurm *slurmFile
+	slurmErr := ""
 	if c.SLURM != "" {
-		if slurm, err = loadSLURM(c.SLURM); err != nil {
-			// SLURM 이 깨졌으면 반영하지 않음 (예외가 갑자기 사라지면 위험)
+		d.mu.Lock()
+		last := d.slurm // 마지막으로 반영한 정상 SLURM (재시작 직후에는 nil)
+		lastAt := d.slurmAt
+		d.mu.Unlock()
+		var run bool
+		slurm, slurmErr, run = chooseSLURM(c.SLURM, last)
+		if !run {
+			// 쓸 정상 SLURM 이 없음 (재시작 직후부터 깨짐) : SLURM 없이 내보내면 뺀 VRP 가 되살아나고 더한 항목이 사라지므로 반영하지 않음
 			d.mu.Lock()
-			d.slurmErr = err.Error()
+			d.slurmErr = slurmErr
 			d.mu.Unlock()
-			d.skipRun(ri, fmt.Sprintf("SLURM %s: %v, keep previous", c.SLURM, err))
+			d.skipRun(ri, fmt.Sprintf("SLURM %s: %s, no previous SLURM, keep previous", c.SLURM, slurmErr))
 			return
+		}
+		if slurmErr != "" {
+			log.Printf("WARNING SLURM %s: %s, using the last good SLURM (loaded %s)", c.SLURM, slurmErr, lastAt.Format(time.RFC3339))
 		}
 	}
 	d.mu.Lock()
-	d.slurmErr = ""
+	d.slurmErr = slurmErr
 	d.mu.Unlock()
 
 	d.fetch.RunDeadline = c.FetchDeadline // reset 이 이 값으로 이번 회차 기한을 정함
@@ -554,15 +578,26 @@ func (d *daemon) cycle() {
 	ps := newPayloadSet(v, slurm)
 
 	ri.VRPs, ri.VAPs, ri.Keys = len(ps.VRPs), len(ps.ASPAs), len(ps.Keys)
+	ri.VRPsV4, ri.VRPsV6 = ps.families()
 	ri.FailedTA, ri.Counts = v.failedTA, v.count
 	// TA 키 교체 예고 (TAK successor) : 놓치면 교체 뒤 그 RIR 전체가 빠지므로 회차마다 로그
 	for _, ex := range v.warnEx[warnTAKSuccessor] {
 		log.Printf("WARNING TA key rollover announced (TAK, update TAL): %s", ex)
 	}
-	ri.PerTA = map[string]int{}
+	ri.PerTA, ri.PerTAV4, ri.PerTAV6 = map[string]int{}, map[string]int{}, map[string]int{}
 	for _, k := range ps.Full {
 		ri.PerTA[k.TA]++
+		if k.Prefix.Addr().Is4() {
+			ri.PerTAV4[k.TA]++
+		} else {
+			ri.PerTAV6[k.TA]++
+		}
 	}
+	// 키를 vrps_per_ta 와 같게 : 한쪽 주소 체계만 있는 TA 도 다른 쪽에 0 을 넣음 (없는 키 = map 의 0 값)
+	for ta := range ri.PerTA {
+		ri.PerTAV4[ta], ri.PerTAV6[ta] = ri.PerTAV4[ta], ri.PerTAV6[ta]
+	}
+	ri.ASPAsPerTA, ri.KeysPerTA, ri.CAsPerTA = v.countsPerTA(ps.TAs)
 	repos := d.fetch.statuses()
 	ri.Repos = map[string]int{}
 	for _, r := range repos {
@@ -632,7 +667,10 @@ func (d *daemon) cycle() {
 	d.countNotApplied(ri)
 	if apply {
 		d.lastOK = time.Now()
-		d.slurm, d.slurmAt = slurm, ri.Start
+		d.slurm = slurm
+		if slurmErr == "" {
+			d.slurmAt = ri.Start // 오류로 마지막 정상본을 쓴 회차는 읽은 시각을 그대로 (상태 slurm.loaded)
+		}
 	}
 	d.mu.Unlock()
 	if apply {
@@ -743,6 +781,19 @@ func (d *daemon) countNotApplied(ri *runInfo) {
 	d.notApplied[reason]++
 }
 
+// chooseSLURM : 이번 회차에 쓸 SLURM. 파일이 정상이면 그것 (errMsg ""), 깨졌으면 마지막으로 반영한 정상본 last (errMsg = 이유),
+// 깨졌고 last 도 없으면 run=false (이 회차를 반영하지 않음)
+func chooseSLURM(path string, last *slurmFile) (cur *slurmFile, errMsg string, run bool) {
+	s, err := loadSLURM(path)
+	switch {
+	case err == nil:
+		return s, "", true
+	case last != nil:
+		return last, err.Error(), true
+	}
+	return nil, err.Error(), false
+}
+
 // skipRun : 검증을 시작하지 못한 회차 (TAL / SLURM 오류) 도 상태 / 이력 / 로그에 남김.
 // 개수는 지금 주고 있는 집합 그대로 (그래프가 0 으로 떨어지지 않게), applied=false + 이유
 func (d *daemon) skipRun(ri *runInfo, reason string) {
@@ -768,7 +819,7 @@ func (d *daemon) skipRun(ri *runInfo, reason string) {
 // newHistRun : 회차 결과 -> 이력 한 줄
 func newHistRun(ri *runInfo, serial uint32, repos []repoStatus) histRun {
 	h := histRun{Start: ri.Start, DurationS: int(ri.DurationS), Applied: ri.Applied, Reason: ri.Reason, Serial: serial,
-		VRPs: ri.VRPs, VAPs: ri.VAPs, Keys: ri.Keys, Announced: ri.Announced, Withdrawn: ri.Withdrawn,
+		VRPs: ri.VRPs, VRPsV4: ri.VRPsV4, VRPsV6: ri.VRPsV6, VAPs: ri.VAPs, Keys: ri.Keys, Announced: ri.Announced, Withdrawn: ri.Withdrawn,
 		PerTA: ri.PerTA, Rejected: map[string]int{}, Unsafe: ri.Unsafe, MB: ri.MB, MemMB: ri.MemMB}
 	for k, n := range ri.Counts {
 		if t, ok := strings.CutSuffix(k, " rejected"); ok {

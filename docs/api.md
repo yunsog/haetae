@@ -39,6 +39,7 @@ For installation, options, the configuration file and logging, see the
 | Check an AS_PATH against ASPA | `GET /api/v1/aspa/verify?path=64503+64502+64501` |
 | VRPs, ASPA and router keys of one AS | `GET /api/v1/as/13335` |
 | VRPs covering / inside a prefix | `GET /api/v1/prefix/1.1.0.0/16` |
+| VRP / ASPA / router key lists, one page at a time | `GET /api/v1/vrps?prefix=1.1.0.0/16&match=any&limit=100`, `GET /api/v1/aspas`, `GET /api/v1/router-keys` |
 | Full set, then only changes | `GET /json-delta`, then `GET /json-delta?session=S&serial=N` |
 | Changes of a single run | `GET /json-delta?session=S&serial=N-1&to=N` |
 | Objects that expire soon | `GET /api/v1/expiring?days=30&as=13335` |
@@ -125,6 +126,7 @@ Paths available to public clients:
 | `GET /api/v1/validity/{AS}/{prefix}` | As for internal clients |
 | `GET /api/v1/as/{AS}` | As for internal clients, at most once a second per client (otherwise 429 with `Retry-After`) |
 | `GET /api/v1/prefix/{prefix}` | As for internal clients |
+| `GET /api/v1/vrps`, `GET /api/v1/aspas`, `GET /api/v1/router-keys` | As for internal clients, at most once a second per client and path (otherwise 429 with `Retry-After`) |
 | `GET /api/v1/aspa/verify` | As for internal clients |
 | `GET /api/v1/vrps/delta` | As for internal clients |
 | `GET /json-delta` | As for internal clients (the full set is already limited per client) |
@@ -207,7 +209,7 @@ minutes is fine.
  "set_updated": "2026-11-01T09:22:15Z",
  "last_applied": "2026-11-01T09:22:15Z",
  "runs": 1,
- "vrps": 1030620, "vaps": 3914, "router_keys": 3,
+ "vrps": 1030620, "vrps_v4": 840112, "vrps_v6": 190508, "vaps": 3914, "router_keys": 3,
  "unsafe_vrps": 98,
  "rtr_open": true,
  "stale": false,
@@ -219,8 +221,10 @@ minutes is fine.
  "last_run": {
   "start": "2026-11-01T09:21:10Z", "duration": "1m5s", "duration_s": 65.2,
   "applied": true,
-  "vrps": 1030620, "vaps": 3914, "router_keys": 3,
+  "vrps": 1030620, "vrps_v4": 840112, "vrps_v6": 190508, "vaps": 3914, "router_keys": 3,
   "vrps_per_ta": {"afrinic": 32048, "apnic": 300748, "arin": 277413, "lacnic": 46108, "ripe": 374303},
+  "vrps_per_ta_v4": {"afrinic": 27101, "apnic": 241090, "arin": 230655, "lacnic": 35077, "ripe": 306189},
+  "vrps_per_ta_v6": {"afrinic": 4947, "apnic": 59658, "arin": 46758, "lacnic": 11031, "ripe": 68114},
   "counts": {"roa valid": 400374, "roa rejected": 23, "cer valid": 55955, "cer rejected": 23,
              "mft valid": 55867, "mft rejected": 85, "crl valid": 55867, "asa valid": 3918,
              "gbr valid": 1, "warn: AIA does not match issuer location": 4142},
@@ -246,6 +250,9 @@ minutes is fine.
 | `last_applied` | When a run result was last applied. |
 | `runs` | Validation runs since the process started. |
 | `vrps`, `vaps`, `router_keys` | Unique VRPs, ASPA customers and router keys served over RTR (after SLURM). |
+| `vrps_v4`, `vrps_v6` | `vrps` split by address family (IPv4 + IPv6 = `vrps`). The same two fields are in `last_run` (0.5.0). |
+| `last_run.vrps_per_ta_v4`, `last_run.vrps_per_ta_v6` | `vrps_per_ta` split by address family, with the same keys (a TA with no IPv6 VRPs shows 0). As in `vrps_per_ta`, a VRP issued under two TAs counts once in each, so the per-TA sums can exceed `vrps` (0.5.0). |
+| `last_run.aspas_per_ta`, `last_run.router_keys_per_ta`, `last_run.cas_per_ta` | Per-TA counts of ASPAs (one per customer AS and TA), router keys and valid CA certificates (the TA certificate itself is not counted). Every TA is a key, with 0 if empty. Entries added by SLURM are not counted. |
 | `unsafe_vrps` | See [/api/v1/unsafe](#get-apiv1unsafe). Present after the first run. |
 | `rtr_open` | `true` only when every configured RTR listener (plain TCP and TLS) is open. A listener that failed to open (for example, port in use) is retried after each applied run. |
 | `stale` | `true` while the served set was validated longer ago than `-stale-warn` (default 1 hour; always `false` when it is 0). Checked every minute. See [GET /healthz](#get-healthz). |
@@ -255,7 +262,7 @@ minutes is fine.
 | `last_run.counts` | Keys are `<type> valid` or `<type> rejected` (type = `cer crl mft roa asa gbr spl tak`), `warn: <message>`, and `unknown file type .<ext>` for non-standard files. |
 | `last_run.repos` | Keys are `<rrdp|rsync> <result>`; see [/repos.json](#get-reposjson). |
 | `repos_problems` | Repositories whose result is not `ok`, with the same fields as [/repos.json](#get-reposjson) (including `consecutive_failures`, `next_try`, `skipped`). |
-| `slurm` | Present only when a SLURM file is configured: `{"file", "loaded", "filtered": {"vrps", "router_keys", "aspas"}, "added": {"vrps", "router_keys", "aspas"}, "error"}`. `error` is present only while the SLURM file cannot be read; cycles are then skipped (`last_run.applied` false, `last_run.reason` starts with `SLURM`) and the previous set is kept. |
+| `slurm` | Present only when a SLURM file is configured: `{"file", "loaded", "filtered": {"vrps", "router_keys", "aspas"}, "added": {"vrps", "router_keys", "aspas"}, "error"}`. `error` is present only while the SLURM file cannot be read. From 0.5.0 the last SLURM that was applied keeps being used and cycles run as usual; only when there is none (right after a restart) is the cycle skipped (`last_run.applied` false, `last_run.reason` starts with `SLURM`) and the previous set kept. |
 | `mem_mb` | Current resident memory. |
 | `handover` | Seamless upgrades of this process (manual 6.7; during one, `/api/v1/objects`, `/expiring`, `/ca` and `/unsafe` answer 503 for about 40 s while the new binary rebuilds the lookup data from the cache): `count` (upgrades so far, `0` after a restart), `last_at`, `from` (previous version), `pause_ms` (how long RTR was paused), `rtr_conns` (connections taken over), `last_error` / `last_error_at` (last aborted upgrade). |
 
@@ -345,7 +352,7 @@ so the history survives restarts.
 ```json
 {"runs": [
  {"start": "2026-11-01T09:21:10Z", "duration_s": 65, "applied": true,
-  "serial": 381, "vrps": 1030620, "vaps": 3914, "router_keys": 3,
+  "serial": 381, "vrps": 1030620, "vrps_v4": 840112, "vrps_v6": 190508, "vaps": 3914, "router_keys": 3,
   "announced": 5, "withdrawn": 2,
   "vrps_per_ta": {"afrinic": 32048, "apnic": 300748, "arin": 277413, "lacnic": 46108, "ripe": 374303},
   "rejected": {"cer": 23, "mft": 85, "roa": 23},
@@ -369,6 +376,7 @@ start with `haetae_`.
 | `haetae_handovers_total` | | Seamless upgrades of this process (counter) |
 | `haetae_session`, `haetae_serial` | | RTR session ID and serial |
 | `haetae_runs_total` | | Runs since start (counter) |
+| `haetae_slurm_error` | | 1 while the SLURM file cannot be read (only when a SLURM file is configured), else 0 (gauge) |
 | `haetae_runs_not_applied_total` | `reason` | Runs not applied, by reason: `ta_failed`, `no_vrp`, `drop_held`, `tal`, `slurm` (counter) |
 | `haetae_rtr_open` | | RTR listener open (1 / 0) |
 | `haetae_rtr_clients` | | Connected RTR clients |
@@ -377,6 +385,7 @@ start with `haetae_`.
 | `haetae_rtr_refused_total` | | RTR connections refused by connection limits (counter, 0.4.0) |
 | `haetae_http_requests_total` | `access` | HTTP requests by `internal` / `public` / `forbidden` (counter, 0.4.0) |
 | `haetae_vrps`, `haetae_vaps`, `haetae_router_keys` | | Served payload counts |
+| `haetae_vrps_by_family` | `family` | Served VRPs by `ipv4` / `ipv6` (0.5.0) |
 | `haetae_data_timestamp_seconds` | | Validation time of served data (epoch) |
 | `haetae_data_age_seconds` | | Age of the served set since validation (seconds). Absent before the first set |
 | `haetae_last_applied_timestamp_seconds` | | Last time a run was applied (epoch) |
@@ -626,7 +635,7 @@ curl -s localhost:8323/api/v1/validity/AS13335/1.1.1.0/24
 #### GET /api/v1/aspa/verify
 
 Verifies one AS_PATH against the served ASPA data (union of all TAs, after
-SLURM), following draft-ietf-sidrops-aspa-verification-29, sections 5.3 to
+SLURM), following draft-ietf-sidrops-aspa-verification-32, sections 5.3 to
 5.6. This is a lookup tool that shows what an ASPA-capable router would
 decide.
 
@@ -722,6 +731,51 @@ Everything Haetae serves for one AS. `{AS}` is `13335` or `AS13335`.
 - `more_specific`: VRPs inside this prefix with a longer prefix length, at most
   10,000; `more_specific_truncated` is true if there were more.
 
+#### Paged lists: GET /api/v1/vrps, /api/v1/aspas, /api/v1/router-keys
+
+The served VRPs, ASPAs and router keys, one page at a time, for user
+interfaces that do not want to download the full set.
+
+```
+GET /api/v1/vrps?as=&prefix=&match=exact|lspec|mspec|any&limit=100&offset=0&serial=
+GET /api/v1/aspas?as=&limit=&offset=&serial=
+GET /api/v1/router-keys?as=&ski=&limit=&offset=&serial=
+```
+
+```json
+{
+ "session": 57885, "serial": 3120, "generatedTime": "2026-11-20T06:31:10Z",
+ "total": 1037317, "offset": 0, "limit": 100,
+ "vrps": [{"asn": 13335, "prefix": "1.0.0.0/24", "maxLength": 24, "ta": "apnic", "expires": 1793801858}]
+}
+```
+
+| Parameter | Meaning |
+|---|---|
+| `limit` | Page size, 1 to 1000 (default 100) |
+| `offset` | First item, from 0. Past the end gives an empty list |
+| `serial` | Optional. If it is not the current serial the answer is `409`; start again from offset 0 |
+| `as` | `vrps`: origin AS. `aspas`: customer or provider AS. `router-keys`: AS of the key |
+| `prefix`, `match` | `vrps` only. `exact` (default): the same prefix. `lspec`: the same or a covering (shorter) prefix. `mspec`: the same or a more specific prefix. `any`: `lspec` or `mspec`. IPv4 and IPv6 never match each other. With `as` too, both must match |
+| `ski` | `router-keys` only: 40 hex digits |
+
+- `total` is the number of matching items. The order is that of the full
+  `/json-delta` (VRPs by address, prefix length, maxLength, ASN, then TA name;
+  router keys by ASN and SKI; ASPAs by customer) and does not change within a
+  serial. Pass the serial of the first page with the next pages so a new run
+  in between is detected instead of items shifting between pages.
+- `vrps` items are those of `/api/v1/prefix` without `roas`; the same VRP from
+  two TAs is two items.
+- `aspas` items are `{customer, providers, ta, expires}`: `providers` is the
+  list served over RTR (union over TAs), `ta` lists the TAs with an ASPA for
+  this customer (comma separated), `expires` is the earliest expiry among them.
+- `keys` items are `{asn, ski, pubkey, ta, expires}` (`ski` in upper-case hex,
+  `pubkey` the base64 SubjectPublicKeyInfo).
+- Items added by SLURM have `"ta": "slurm"` and expire 24 hours after the run.
+- For a minute or two after a restart or upgrade, while the lookup data is
+  rebuilt (`/api/v1/objects` answers 503), `aspas` and `keys` items have an
+  empty `ta` and `expires` 0. VRP items are complete.
+
 ### Objects, CAs and expiry
 
 These endpoints work on the full object list of the last run. They return 503
@@ -746,13 +800,14 @@ below.
 | `type` | `cer` (TA, CA and router certificates), `crl`, `mft`, `roa`, `asa` (ASPA), `gbr`, `spl`, `tak` |
 | `parent` | URI of the issuing CA certificate |
 | `notBefore`, `notAfter` | Validity of the object's own certificate. For `mft` and `crl`: thisUpdate and nextUpdate |
-| `status`, `reason` | `valid` or `rejected`; `reason` is present for rejected objects. A rejected certificate whose kind is known has `summary: {"kind": ...}` only (none if it could not be parsed at all) |
+| `status`, `reason` | `valid` or `rejected`; `reason` is present for rejected objects. A rejected object that could be parsed keeps `sha256`, `notBefore` / `notAfter` and the same `summary` as a valid one (CA `resources` only when they could be resolved), so `as` / `prefix` filters also find it; one that could not be parsed has only `sha256` (and `summary.kind` for a certificate of known kind) |
 | `summary` | Depends on the type (below) |
 
 | Type | `summary` |
 |---|---|
-| `cer` TA / CA | `kind` (`TA` / `CA`), `repository`, `notify`, `resources` `{ipv4, ipv6, asn}` with inheritance resolved; ranges are `a/n` or `a-b` |
-| `cer` router | `kind: "router"`, `asns`, `ski` |
+| `cer` TA / CA | `kind` (`TA` / `CA`), `repository`, `notify`, `resources` `{ipv4, ipv6, asn}` with inheritance resolved; ranges are `a/n` or `a-b`; identifiers as below |
+| `cer` router | `kind: "router"`, `asns`; identifiers as below |
+| `cer` identifiers | `ski`, `aki` (absent for a TA), `serial` (upper-case hex), `spki_sha256` (SHA-256 of the SubjectPublicKeyInfo, lower-case hex) |
 | `roa` | `asn`, `vrps`, `prefixes` `[{prefix, maxLength}]` |
 | `asa` | `customer`, `providers` |
 | `gbr` | `vcard` `{FN, ORG, EMAIL, TEL, ADR}`, `warnings` |
@@ -918,6 +973,12 @@ counters are kept in memory and start from zero after a restart.
 
 Rejected objects, one per line: `URI<TAB>reason`.
 
+Reasons (here, in `/objects.jsonl`, `/api/v1/objects` and `/api/v1/ca`) and
+repository errors (`/repos.json`, status API) carry no server-local details:
+cache paths are shown relative to the cache directory
+(`stat rsync/host/.../x.mft: ...`) and the local DNS resolver address
+(` on 127.0.0.53:53`) is removed. The log keeps the original text.
+
 ## Output files
 
 The output directory (`-o`, default `/var/lib/haetae/out`) holds the files
@@ -1000,7 +1061,7 @@ Sent by Haetae:
 
 Accepted from routers: Reset Query (2), Serial Query (1) and Error Report (10).
 A PDU type defined for the session's version but not sent by routers gets
-Error Report code 3 (Invalid Request, draft-ietf-sidrops-8210bis-29 section
+Error Report code 3 (Invalid Request, draft-ietf-sidrops-8210bis-31 section
 8.5); a type not defined for that version gets code 5 (Unsupported PDU Type). A PDU with
 a bad length (less than 8, more than 64 KiB, or the wrong fixed length for a
 query) gets code 0 (Corrupt Data). In every error case the connection is
@@ -1133,7 +1194,7 @@ haetae -rtr-tls :3324 -rtr-tls-cert /etc/haetae/rtr.crt -rtr-tls-key /etc/haetae
        -rtr-tls-ca /etc/haetae/routers-ca.pem
 ```
 
-- TLS 1.3 only (RFC 9852 in BCP 195, cited by draft-ietf-sidrops-8210bis-29; 1.2 before 0.4.0).
+- TLS 1.3 only (RFC 9852 in BCP 195, cited by draft-ietf-sidrops-8210bis-31; 1.2 before 0.4.0).
 - With `-rtr-tls-ca`, routers must present a certificate signed by that CA.
   Without it, any router in `-rtr-allow` can connect.
 - `-rtr-allow` applies as for plain TCP.

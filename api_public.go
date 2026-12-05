@@ -141,6 +141,17 @@ func (d *daemon) publicHandler() http.Handler {
 		d.handleAS(w, r)
 	})
 	mux.HandleFunc("GET /api/v1/prefix/{prefix...}", d.handlePrefix)
+	// 쪽 목록 (11-20) : 쪽당 최대 1000 항목이라 가볍지만 끝까지 훑는 것을 막으려고 종류마다 주소당 publicQueryEvery 에 한 번
+	for path, h := range map[string]http.HandlerFunc{
+		"/api/v1/vrps": d.handleVRPList, "/api/v1/aspas": d.handleASPAList, "/api/v1/router-keys": d.handleRouterKeyList,
+	} {
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+			if d.tooSoonEvery(w, r, path, publicQueryEvery) {
+				return
+			}
+			h(w, r)
+		})
+	}
 	mux.HandleFunc("GET /json-delta", d.handleJSONDelta) // 전체 (reset) 는 원래 주소마다 제한
 	mux.HandleFunc("GET /healthz", d.handleHealthz)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +160,7 @@ func (d *daemon) publicHandler() http.Handler {
 	return mux
 }
 
-// publicQueryEvery : 공개 쪽 /api/v1/as 를 주소마다 이 간격에 한 번
+// publicQueryEvery : 공개 쪽 /api/v1/as 와 쪽 목록 (vrps / aspas / router-keys) 을 주소마다 이 간격에 한 번
 const publicQueryEvery = time.Second
 
 // tooSoon : 이 주소가 kind 를 간격 (-delta-full-interval) 안에 다시 받으려 하면 429 + Retry-After 를 쓰고 true

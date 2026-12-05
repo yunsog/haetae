@@ -295,3 +295,21 @@ func TestClientWaitMixed(t *testing.T) {
 		t.Error("long entry swept by short interval")
 	}
 }
+
+// 거부 이유 / 저장소 오류에서 캐시 절대경로와 로컬 DNS 서버 주소를 뺌 (장승 요청 11-21)
+func TestPublicMsg(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"no valid manifest available: stat /var/lib/haetae/cache/rsync/h/repo/x.mft: no such file or directory",
+			"no valid manifest available: stat rsync/h/repo/x.mft: no such file or directory"},
+		{`Get "https://h:3030/n.xml": dial tcp: lookup h on 127.0.0.53:53: no such host`,
+			`Get "https://h:3030/n.xml": dial tcp: lookup h: no such host`},
+		{"lookup h on [::1]:53: server misbehaving", "lookup h: server misbehaving"},
+		{"read udp 127.0.0.1:41234->127.0.0.53:53: i/o timeout", "read udp dns: i/o timeout"},
+		{"dial tcp 192.0.2.1:443: connect: connection refused", "dial tcp 192.0.2.1:443: connect: connection refused"},
+	}
+	for _, c := range cases {
+		if got := publicMsg(c.in, "/var/lib/haetae/cache/"); got != c.want {
+			t.Errorf("publicMsg(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+	}
+}

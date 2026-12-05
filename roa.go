@@ -39,6 +39,10 @@ func parseROA(der []byte) (*rpkiROA, error) {
 		return nil, err
 	}
 	r := &rpkiROA{signedObject: so}
+	// RFC 9582 4 : EE 의 IP 자원에 inherit 금지 (거부는 아직 안 함, 경고만)
+	if so.EE.IPs.V4.Inherit || so.EE.IPs.V6.Inherit {
+		so.EE.note("ROA EE certificate with inherit (RFC 9582 4)")
+	}
 
 	top, err := derOne(so.Content)
 	if err != nil {

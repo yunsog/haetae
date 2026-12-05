@@ -37,6 +37,8 @@ type ipFamily struct {
 // ipResources : IPv4 + IPv6
 type ipResources struct {
 	V4, V6 ipFamily
+	// NonCanon = RFC 3779 2.2.3 의 정규 형식 (canonical) 이 아닌 이유 (처음 하나, 없으면 ""). 거부는 아니고 경고용
+	NonCanon string
 }
 
 // asRange : AS 번호 [Min, Max]
@@ -49,7 +51,10 @@ type asResources struct {
 	Present  bool
 	Inherit  bool
 	Ranges   []asRange
+	MinEqMax bool // min == max 인 range 모양 항목 (RFC 3779 가 정하지 않음, 경고만)
 	HasRange bool // range 모양으로 적은 항목이 있음 (ASPA EE 는 id 하나만, aspa-profile 4 장)
+	// NonCanon = RFC 3779 3.2.3.4 의 정규 형식이 아닌 이유 (처음 하나). 경고용
+	NonCanon string
 }
 
 // afiLen : 주소 체계의 바이트 수
@@ -89,6 +94,7 @@ func parseIPAddrBlocks(der []byte) (ipResources, error) {
 	if err != nil {
 		return res, fmt.Errorf("IPAddrBlocks: %w", err)
 	}
+	prevAFI := 0
 	for _, f := range fams {
 		fc, err := derSeq(f, 2, 2)
 		if err != nil {
@@ -103,6 +109,10 @@ func parseIPAddrBlocks(der []byte) (ipResources, error) {
 			return res, fmt.Errorf("addressFamily length %d (SAFI not allowed)", len(afiB))
 		}
 		afi := int(afiB[0])<<8 | int(afiB[1])
+		if afi <= prevAFI && res.NonCanon == "" {
+			res.NonCanon = "address families not in ascending order (RFC 3779 2.2.3.2)"
+		}
+		prevAFI = afi
 		var fam *ipFamily
 		switch afi {
 		case afiIPv4:
@@ -134,7 +144,13 @@ func parseIPAddrBlocks(der []byte) (ipResources, error) {
 			if err != nil {
 				return res, err
 			}
+			if !it.is(tagBitString) && isPrefixRange(r, afiLen(afi)) && res.NonCanon == "" {
+				res.NonCanon = "range that can be a prefix (RFC 3779 2.2.3.7)"
+			}
 			fam.Ranges = append(fam.Ranges, r)
+		}
+		if res.NonCanon == "" {
+			res.NonCanon = ipNonCanon(fam.Ranges, afiLen(afi))
 		}
 		if err := sortCheckIP(fam.Ranges); err != nil {
 			return res, fmt.Errorf("afi %d: %w", afi, err)
@@ -178,6 +194,53 @@ func parseIPAddressOrRange(n derNode, afi int) (ipRange, error) {
 		return r, fmt.Errorf("range min > max")
 	}
 	return r, nil
+}
+
+// isPrefixRange : [Min, Max] 가 prefix 하나로 쓸 수 있는 범위인지 (RFC 3779 2.2.3.7 의 의사 코드).
+// alen = 주소 바이트 수 (IPv4 = 4, IPv6 = 16)
+func isPrefixRange(r ipRange, alen int) bool {
+	n := 0 // 앞에서부터 같은 비트 수
+	for n < alen*8 && (r.Min[n/8]^r.Max[n/8])&(0x80>>(n%8)) == 0 {
+		n++
+	}
+	for i := n; i < alen*8; i++ {
+		bit := byte(0x80 >> (i % 8))
+		if r.Min[i/8]&bit != 0 || r.Max[i/8]&bit == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ipAdjacent : a 의 바로 다음 주소가 b 인지 (alen 바이트 안에서)
+func ipAdjacent(a, b [16]byte, alen int) bool {
+	for i := alen - 1; i >= 0; i-- {
+		a[i]++
+		if a[i] != 0 {
+			break
+		}
+		if i == 0 {
+			return false // 맨 끝 주소 + 1
+		}
+	}
+	return bytes.Equal(a[:alen], b[:alen])
+}
+
+// ipNonCanon : 한 주소 체계의 항목 (인증서에 적힌 순서 그대로) 이 정규 형식인지. 아니면 이유, 맞으면 ""
+//
+//	정렬 (낮은 주소 순), 붙어 있는 범위는 하나로 (RFC 3779 2.2.3.6)
+func ipNonCanon(rs []ipRange, alen int) string {
+	for i := 1; i < len(rs); i++ {
+		if bytes.Compare(rs[i].Min[:], rs[i-1].Min[:]) < 0 {
+			return "addressesOrRanges not sorted (RFC 3779 2.2.3.6)"
+		}
+	}
+	for i := 1; i < len(rs); i++ {
+		if ipAdjacent(rs[i-1].Max, rs[i].Min, alen) {
+			return "contiguous prefixes / ranges not combined (RFC 3779 2.2.3.6)"
+		}
+	}
+	return ""
 }
 
 // sortCheckIP : Min 순 정렬 후 겹침 거부 (rpki-client 와 같이 겹침만 오류)
@@ -251,13 +314,22 @@ func parseASIdentifiers(der []byte) (asResources, error) {
 			}
 			r.Min, r.Max = uint32(lo), uint32(hi)
 			res.HasRange = true
+			res.MinEqMax = res.MinEqMax || lo == hi
 		}
 		res.Ranges = append(res.Ranges, r)
+	}
+	for i := 1; i < len(res.Ranges); i++ {
+		if res.Ranges[i].Min < res.Ranges[i-1].Min {
+			res.NonCanon = "AS identifiers not sorted (RFC 3779 3.2.3.4)"
+		}
 	}
 	sort.Slice(res.Ranges, func(i, j int) bool { return res.Ranges[i].Min < res.Ranges[j].Min })
 	for i := 1; i < len(res.Ranges); i++ {
 		if res.Ranges[i].Min <= res.Ranges[i-1].Max {
 			return res, fmt.Errorf("overlapping AS ranges")
+		}
+		if res.NonCanon == "" && res.Ranges[i].Min == res.Ranges[i-1].Max+1 {
+			res.NonCanon = "contiguous AS identifiers not combined (RFC 3779 3.2.3.4)"
 		}
 	}
 	return res, nil

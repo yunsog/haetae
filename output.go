@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -258,4 +260,23 @@ func (v *validator) writeOutputs(dir string, started time.Time) error {
 // sortObjects : 객체 목록을 URI 순으로 (조회 API 의 이분 탐색, queryView.object)
 func (v *validator) sortObjects() {
 	sort.Slice(v.objects, func(i, j int) bool { return v.objects[i].URI < v.objects[j].URI })
+}
+
+// dnsServerRe : Go 이름 풀기 오류 안의 로컬 DNS 서버 주소.
+// " on 127.0.0.53:53" (lookup x on 서버: ...) 와 "127.0.0.1:41234->127.0.0.53:53" (read udp ...)
+var dnsServerRe = regexp.MustCompile(` on (\[[0-9A-Fa-f:.%]+\]|[0-9.]+):53\b|(\[[0-9A-Fa-f:.%]+\]|[0-9.]+):[0-9]+->(\[[0-9A-Fa-f:.%]+\]|[0-9.]+):53\b`)
+
+// publicMsg : 출력 파일 / API 로 나가는 오류 문구에서 서버 내부 정보를 뺌 (장승 요청 11-21).
+// 캐시 절대경로 -> 캐시 안 상대경로 (rsync/host/...), 로컬 DNS 서버 주소 -> 지움.
+// 거부 이유 (rejects.txt, objects.jsonl, /api/v1/objects, /api/v1/ca) 와 저장소 오류 (repos.json, 상태 API) 에 씀
+func publicMsg(msg, cacheDir string) string {
+	if cacheDir != "" {
+		msg = strings.ReplaceAll(msg, filepath.Clean(cacheDir)+"/", "")
+	}
+	return dnsServerRe.ReplaceAllStringFunc(msg, func(m string) string {
+		if strings.HasPrefix(m, " on ") {
+			return ""
+		}
+		return "dns" // read udp dns: i/o timeout
+	})
 }

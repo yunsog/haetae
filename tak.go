@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/asn1"
@@ -28,10 +29,11 @@ import (
 var oidCTTAK = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 50}
 
 type taKey struct {
-	Comments []string
-	URIs     []string // rsync:// 또는 https:// (TA 인증서 위치)
-	SPKI     []byte   // DER SubjectPublicKeyInfo
-	SKI      []byte   // SHA-1(공개키 비트) = 그 키로 만든 TA 인증서의 SKI
+	Comments   []string
+	URIs       []string // rsync:// 또는 https:// (TA 인증서 위치)
+	SPKI       []byte   // DER SubjectPublicKeyInfo
+	SKI        []byte   // SHA-1(공개키 비트) = 그 키로 만든 TA 인증서의 SKI
+	NotRSA2048 bool     // RSA 2048 / 65537 이 아님 (경고만)
 }
 
 type rpkiTAK struct {
@@ -119,8 +121,13 @@ func parseTAKey(n derNode) (taKey, error) {
 	}
 	// 공개키 : RSA 여야 하고 crypto/x509 로 형식 확인
 	k.SPKI = f[2].Full
-	if _, err := x509.ParsePKIXPublicKey(k.SPKI); err != nil {
+	pub, err := x509.ParsePKIXPublicKey(k.SPKI)
+	if err != nil {
 		return k, fmt.Errorf("subjectPublicKeyInfo: %w", err)
+	}
+	// RFC 9691 은 알고리즘을 정하지 않음 (TA 인증서는 RFC 7935 = RSA 2048 / 65537). 다르면 경고만
+	if pk, ok := pub.(*rsa.PublicKey); !ok || pk.N.BitLen() != 2048 || pk.E != 65537 {
+		k.NotRSA2048 = true
 	}
 	spki, err := derSeq(f[2], 2, 2)
 	if err != nil {
@@ -149,6 +156,11 @@ func (v *validator) checkTAK(ctx *caCtx, t *rpkiTAK, uri string) {
 	if ctx.Depth != 0 || !bytes.Equal(t.Current.SKI, ctx.Cert.SKI) {
 		v.warn(warnTAKNotTA, uri)
 		return
+	}
+	for name, k := range map[string]*taKey{"current": &t.Current, "predecessor": t.Predecessor, "successor": t.Successor} {
+		if k != nil && k.NotRSA2048 {
+			v.warn("TAK "+name+" key is not RSA 2048", uri)
+		}
 	}
 	if t.Successor != nil {
 		v.warn(warnTAKSuccessor, fmt.Sprintf("%s: successor SKI %X, certificate %s (%s)",

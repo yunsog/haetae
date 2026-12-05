@@ -263,6 +263,29 @@ func TestRangeString(t *testing.T) {
 	}
 }
 
+// TestVRPFamilies : 주소 체계별 VRP 수 (11-22 장승 요청). 합 = 전체, 상태 / metrics 에 칸
+func TestVRPFamilies(t *testing.T) {
+	p := &payloadSet{VRPs: map[rtrVRP]bool{
+		{netip.MustParsePrefix("192.0.2.0/24"), 24, 64496}:    true,
+		{netip.MustParsePrefix("198.51.100.0/24"), 24, 64496}: true,
+		{netip.MustParsePrefix("2001:db8::/32"), 48, 64496}:   true,
+	}}
+	if v4, v6 := p.families(); v4 != 2 || v6 != 1 {
+		t.Errorf("families %d %d", v4, v6)
+	}
+	d := testDaemon(t)
+	d.st.Cur = p
+	_, m := get(t, d.apiHandler(), "GET", "/api/v1/status", "")
+	if m["vrps_v4"].(float64) != 2 || m["vrps_v6"].(float64) != 1 {
+		t.Errorf("status v4 %v v6 %v", m["vrps_v4"], m["vrps_v6"])
+	}
+	rec := httptest.NewRecorder()
+	d.apiHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), `haetae_vrps_by_family{family="ipv6"} 1`) {
+		t.Error("metrics: no haetae_vrps_by_family")
+	}
+}
+
 func TestHistory(t *testing.T) {
 	d := testDaemon(t)
 	for i := 0; i < 30; i++ {
@@ -442,5 +465,27 @@ func TestNewSessionDiffers(t *testing.T) {
 		if newSession(uint16(i)) == uint16(i) {
 			t.Fatal("same session")
 		}
+	}
+}
+
+// TestCountsPerTA : TA 별 ASPA / 라우터 키 / 유효 CA 수 (11-22 장승 요청). 0 인 TA 도 키가 있고, TA 인증서 / 무효 CA 는 안 셈
+func TestCountsPerTA(t *testing.T) {
+	v := &validator{
+		aspas: map[aspaKey]*aspaOut{{64496, "ripe"}: {}, {64496, "apnic"}: {}, {64497, "ripe"}: {}},
+		rkeys: []routerKeyOut{{TA: "ripe"}},
+		objects: []objInfo{
+			{Type: "cer", Status: "valid", TA: "ripe", Summary: map[string]any{"kind": "CA"}},
+			{Type: "cer", Status: "valid", TA: "ripe", Summary: map[string]any{"kind": "CA"}},
+			{Type: "cer", Status: "invalid", TA: "ripe", Summary: map[string]any{"kind": "CA"}},
+			{Type: "cer", Status: "valid", TA: "ripe", Summary: map[string]any{"kind": "TA"}},
+			{Type: "roa", Status: "valid", TA: "ripe"},
+		},
+	}
+	a, k, c := v.countsPerTA([]string{"ripe", "apnic", "lacnic"})
+	if a["ripe"] != 2 || a["apnic"] != 1 || a["lacnic"] != 0 || k["ripe"] != 1 || k["apnic"] != 0 || c["ripe"] != 2 {
+		t.Errorf("aspas %v keys %v cas %v", a, k, c)
+	}
+	if _, ok := c["lacnic"]; !ok {
+		t.Error("0 인 TA 의 키가 없음")
 	}
 }

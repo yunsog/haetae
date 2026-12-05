@@ -12,6 +12,12 @@ package main
 // 파일이 없으면 (nil) 아무것도 안 함.
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/sha1"
+	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -43,17 +49,17 @@ type slurmASPAFilter struct {
 }
 
 type slurmPrefixAssertion struct {
-	ASN       uint32 `json:"asn"`
-	Prefix    string `json:"prefix"`
-	MaxLength int    `json:"maxPrefixLength,omitempty"`
-	Comment   string `json:"comment,omitempty"`
+	ASN       *uint32 `json:"asn"` // 필수 (없으면 0 = AS0 이 되지 않게 포인터. AS0 을 뜻하면 "asn": 0 을 적음)
+	Prefix    string  `json:"prefix"`
+	MaxLength int     `json:"maxPrefixLength,omitempty"`
+	Comment   string  `json:"comment,omitempty"`
 }
 
 type slurmBGPsecAssertion struct {
-	ASN     uint32 `json:"asn"`
-	SKI     string `json:"SKI"`
-	Key     string `json:"routerPublicKey"`
-	Comment string `json:"comment,omitempty"`
+	ASN     *uint32 `json:"asn"` // 필수
+	SKI     string  `json:"SKI"`
+	Key     string  `json:"routerPublicKey"`
+	Comment string  `json:"comment,omitempty"`
 }
 
 type slurmASPAAssertion struct {
@@ -90,8 +96,14 @@ func loadSLURM(path string) (*slurmFile, error) {
 		return nil, err
 	}
 	var s slurmFile
-	if err := json.Unmarshal(b, &s); err != nil {
+	// 모르는 칸 (오타) 은 오류 : 조용히 무시하면 필터가 넓어지거나 AS0 이 추가됨 (12-05)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
 		return nil, fmt.Errorf("SLURM JSON: %w", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("SLURM JSON: data after the top-level object")
 	}
 	if err := s.checkASPA(); err != nil {
 		return nil, err
@@ -118,7 +130,10 @@ func loadSLURM(path string) (*slurmFile, error) {
 			}
 		}
 	}
-	for _, a := range s.Asserts.Prefix {
+	for i, a := range s.Asserts.Prefix {
+		if a.ASN == nil {
+			return nil, fmt.Errorf("prefixAssertion #%d without asn", i+1)
+		}
 		p, err := netip.ParsePrefix(a.Prefix)
 		if err != nil || p != p.Masked() {
 			return nil, fmt.Errorf("prefixAssertion bad prefix %q", a.Prefix)
@@ -127,15 +142,46 @@ func loadSLURM(path string) (*slurmFile, error) {
 			return nil, fmt.Errorf("prefixAssertion bad maxPrefixLength %d", a.MaxLength)
 		}
 	}
-	for _, a := range s.Asserts.BGPsec {
-		if ski, err := b64url(a.SKI); err != nil || len(ski) != 20 {
-			return nil, fmt.Errorf("bgpsecAssertion bad SKI")
-		}
-		if _, err := b64url(a.Key); err != nil {
-			return nil, fmt.Errorf("bgpsecAssertion bad routerPublicKey")
+	for i, a := range s.Asserts.BGPsec {
+		if err := checkBGPsecAssertion(a); err != nil {
+			return nil, fmt.Errorf("bgpsecAssertion #%d: %w", i+1, err)
 		}
 	}
 	return &s, nil
+}
+
+// checkBGPsecAssertion : asn 필수, routerPublicKey = ECDSA P-256 SubjectPublicKeyInfo (RFC 8208 / 8209),
+// SKI = 그 공개 키 비트의 SHA-1 (RFC 6487 4.8.2 와 같은 규칙)
+func checkBGPsecAssertion(a slurmBGPsecAssertion) error {
+	if a.ASN == nil {
+		return fmt.Errorf("without asn")
+	}
+	ski, err := b64url(a.SKI)
+	if err != nil || len(ski) != 20 {
+		return fmt.Errorf("bad SKI (base64url, 20 bytes)")
+	}
+	key, err := b64url(a.Key)
+	if err != nil || len(key) == 0 {
+		return fmt.Errorf("bad routerPublicKey (base64url)")
+	}
+	pub, err := x509.ParsePKIXPublicKey(key)
+	if err != nil {
+		return fmt.Errorf("routerPublicKey is not a SubjectPublicKeyInfo: %v", err)
+	}
+	if pk, ok := pub.(*ecdsa.PublicKey); !ok || pk.Curve != elliptic.P256() {
+		return fmt.Errorf("routerPublicKey is not ECDSA P-256")
+	}
+	var spki struct {
+		Algorithm asn1.RawValue
+		PublicKey asn1.BitString
+	}
+	if rest, err := asn1.Unmarshal(key, &spki); err != nil || len(rest) != 0 {
+		return fmt.Errorf("routerPublicKey: bad SubjectPublicKeyInfo")
+	}
+	if h := sha1.Sum(spki.PublicKey.Bytes); !bytes.Equal(h[:], ski) {
+		return fmt.Errorf("SKI is not the SHA-1 of routerPublicKey")
+	}
+	return nil
 }
 
 // checkASPA : 판에 따른 aspa* 키 (1 = 없어야, 2 = 있어야) 와 -04 3 장 규칙
@@ -231,19 +277,19 @@ func (s *slurmFile) addAssertions(p *payloadSet) {
 		if ml == 0 {
 			ml = pf.Bits()
 		}
-		k := vrpKey{a.ASN, pf, ml, "slurm"}
+		k := vrpKey{*a.ASN, pf, ml, "slurm"}
 		if _, ok := p.FullExp[k]; !ok {
 			p.Full = append(p.Full, k)
 		}
 		p.FullExp[k] = p.Built.Add(24 * time.Hour)
-		p.VRPs[rtrVRP{pf, uint8(ml), a.ASN}] = true
+		p.VRPs[rtrVRP{pf, uint8(ml), *a.ASN}] = true
 	}
 	for _, a := range s.Asserts.BGPsec {
 		ski, _ := b64url(a.SKI)
 		key, _ := b64url(a.Key)
 		var k rtrKey
 		copy(k.SKI[:], ski)
-		k.ASN, k.SPKI = a.ASN, string(key)
+		k.ASN, k.SPKI = *a.ASN, string(key)
 		p.Keys[k] = true
 	}
 	for _, a := range s.Asserts.ASPA {
@@ -257,4 +303,18 @@ func (s *slurmFile) addAssertions(p *payloadSet) {
 		}
 		p.ASPAs[c] = mergedProviders(m)
 	}
+}
+
+// runSLURMCheck : -slurm-check. 상주 해태가 회차마다 하는 것과 같은 검사 (loadSLURM) 를 파일 하나에만 함.
+// 정상이면 항목 수를 보여 주고 0, 오류면 이유를 보여 주고 1
+func runSLURMCheck(path string) int {
+	s, err := loadSLURM(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "SLURM %s : 오류 : %v\n", path, err)
+		return 1
+	}
+	fmt.Printf("SLURM %s : 정상 (slurmVersion %d)\n", path, s.Version)
+	fmt.Printf("  빼기  : prefix %d, bgpsec %d, aspa %d\n", len(s.Filters.Prefix), len(s.Filters.BGPsec), len(s.Filters.ASPA))
+	fmt.Printf("  더하기: prefix %d, bgpsec %d, aspa %d\n", len(s.Asserts.Prefix), len(s.Asserts.BGPsec), len(s.Asserts.ASPA))
+	return 0
 }

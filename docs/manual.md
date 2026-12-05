@@ -9,7 +9,7 @@ and to other systems over an HTTP API.
 | Version | Haetae 0.2.0 |
 | Binary | a single `haetae` executable (Go, standard library only). It does fetching, validation, RTR and the HTTP API |
 | Requirements | Linux, the `rsync` command (fallback when RRDP fails), an accurate system clock (NTP) |
-| Standards | RPKI objects RFC 6487 / 6488 (+ 9589 signing-time) / 3779 / 9582 / 9286 (+ 9981 manifest numbers) / 8630 (+ 10097 TA tiebreaking) (+ 9829 CRL numbers), RRDP RFC 8182 (+ 9674 same-origin, 9697 desync detection), RTR RFC 6810 / 8210 (+ draft-ietf-sidrops-8210bis-29 for v2), SLURM RFC 8416. Draft revisions followed: 8210bis-29, aspa-profile-31, aspa-verification-29, rpki-ccr-11, rpki-prefixlist-05, aspa-slurm-04, constraining-rpki-trust-anchors-02, prefer-rrdp-02 (checked 2026-11-18) |
+| Standards | RPKI objects RFC 6487 / 6488 (+ 9589 signing-time) / 3779 / 9582 / 9286 (+ 9981 manifest numbers) / 8630 (+ 10097 TA tiebreaking) (+ 9829 CRL numbers), RRDP RFC 8182 (+ 9674 same-origin, 9697 desync detection), RTR RFC 6810 / 8210 (+ draft-ietf-sidrops-8210bis-31 for v2), SLURM RFC 8416. Draft revisions followed: 8210bis-31, aspa-profile-32, aspa-verification-32, rpki-ccr-11, rpki-prefixlist-05, aspa-slurm-04, constraining-rpki-trust-anchors-02, prefer-rrdp-02 (checked 2026-11-18; the newer revisions of 2026-12-05 were compared by their changes only) |
 
 This manual assumes you know the basic RPKI concepts. The HTTP API is described in detail in [api.md](api.md).
 
@@ -130,7 +130,8 @@ Value ranges given in parentheses are checked at start and on reload: an out-of-
 | `-o` | daemon: `/var/lib/haetae/out` | `paths.out` | restart | Output directory |
 | `-state` | `/var/lib/haetae/state` | `paths.state` | restart | State directory (includes the lock: two instances cannot use the same directory). At start-up the directory is set to 0750 and the lock file to 0600, so other accounts cannot hold the lock and block the next restart |
 | `-tal` | (empty = the 5 built-in TALs) | `paths.tal` | next cycle | TAL directory (`*.tal`). Only for emergency RIR key rollovers (section 7.6) |
-| `-slurm` | (none) | `paths.slurm` | next cycle | SLURM file (if it is broken, that cycle is not applied) |
+| `-slurm` | (none) | `paths.slurm` | next cycle | SLURM file. Read from scratch every cycle (editing the contents needs no reload; it takes effect from the next cycle). If it is broken, the last SLURM that was applied keeps being used |
+| `-slurm-check FILE` | | | | Only checks one SLURM file and exits (0 and the entry counts if it is good, 1 and the reason if not). Works any time, independent of the running daemon |
 | `-ccr` / `-ccr-keep` / `-ccr-dir` | off / 168h / (empty = `<out>/ccr`) | `ccr.mode` / `ccr.keep` / `ccr.dir` | next cycle | CCR output and archive (0.4.0, section 8.3). mode = off \| latest \| daily \| hourly \| cycle |
 | `-constraints` | (empty = off) | `paths.constraints` | next cycle | TA constraints directory (`<TAL name>.constraints`, 0.4.0, section 7.6). If the directory cannot be read, the cycle is skipped |
 
@@ -329,6 +330,14 @@ Apply the same sources in the host firewall, so access is limited in two layers.
    - SKI check: if the SKI of a certificate (TA / CA / router / object EE) is not the SHA-1 hash of its public key
      (RFC 6487 section 4.8.2), only a warning is counted: `SKI is not SHA-1 of public key` in `summary.txt` /
      `last_run.counts`, with up to 5 example URIs. The certificate is not rejected (for now)
+   - Profile checks (0.5.0): things the RFCs say MUST (NOT) that Haetae used to accept are now counted as warnings only
+     (nothing is rejected yet): `warn: profile: ...` in `summary.txt` / `last_run.counts`, with up to 5 example URIs.
+     Resources not in canonical form (RFC 3779 2.2.3.6, 2.2.3.7, 3.2.3.4), `inherit` in a ROA EE certificate (RFC 9582 section 4), a GBR EE
+     certificate without `inherit` (RFC 6493 section 6), EKU in an object EE certificate (RFC 6487 4.8.5), `authorityCertIssuer` / serial in the AKI
+     (4.8.3), `reasons` / `cRLIssuer` in the CRLDP (4.8.6), a critical AKI / CRLDP / AIA / SIA (4.8), and an SIA in a BGPsec router certificate
+     (RFC 8209 3.1.3.3). Four cases the RFCs leave open are only counted: names with attributes other than one CommonName and one
+     serialNumber (RFC 6487 4.4), an AS range with min equal to max, a TAK key that is not RSA 2048 (RFC 9691 names no algorithm;
+     RFC 7935 applies to TA certificates) and a manifest EE CRLDP that is not the CA's CRL (`manifest EE CRLDP does not match issuer CRL`)
    - Manifest fallback (RFC 9286 section 6.7): every publication point that passes is stored under
      `<cache>/valid/<hex>/` (the manifest, the listed files as hard links, `NUMBER`), where `<hex>` is the SHA-256 of the CA public key,
      its RRDP notify URI and its manifest URI (a CA that copies another CA's manifest URI gets a different copy). If the freshly fetched
@@ -342,9 +351,19 @@ Apply the same sources in the host firewall, so access is limited in two layers.
      (RFC 9286 section 4.2.1). Stored copies made before 0.4.0 have no `THISUPDATE` file and are compared by number only until the manifest changes
    - Manifest filename changes (RFC 9981, 0.4.0): when the last segment of a CA's manifest URI changes, the manifest number
      starts over (stored copies are kept per manifest URI) and the warning `manifest filename changed, manifest number reset (RFC 9981)`
-     is counted (example = old URI -> new URI). The comparison is in memory between cycles, so the first cycle after a restart or upgrade skips it
+     is counted (example = old URI -> new URI). The comparison is in memory between cycles, so the first cycle after a restart or upgrade skips it.
+     A CA is identified by its public key and issuer (AKI); before 0.5.0 by the public key only, so a certificate from another issuer
+     that carries the same key and points to another manifest name gave a false warning
    - A manifest whose EE signedObject differs from the manifest location is a failed fetch: the previous valid copy is used
      (RFC 9981 section 4; before 0.4.0 only a warning)
+   - The same CA certificate seen again with the same effective (inherit-resolved) resources is skipped (a loop), warning
+     `duplicate CA (same certificate and resources)`. Before 0.5.0 the resources were not part of the check, so a child CA with
+     inherited resources first reached through a rogue certificate (another issuer, same key and SIA) was not processed again on the genuine path
+   - When different CA certificates point to the same publication point (same public key, SKI, notify and manifest), each path is
+     still judged on its own (0.5.0), but only two paths are fully validated. From the third on, an index built by the second path is
+     used: only the files within that path's resources are processed again, the rest is one warning
+     `publication point shared by several CA certificates, objects outside resources skipped`. This stops a flood of rogue
+     certificates from stalling a cycle (synthetic test: 2,000 ROAs with 100 rogue certificates, 18.6 s -> 1 s)
    - Stored copies of CAs not seen in a cycle are removed, only when all TAs completed (log `valid: removed N stale publication points`)
    - Daemon (and `-t`) mode only. `-validate` (offline comparison) does not use it, like `rpki-client -n`.
      Tested on a real snapshot with an empty repository cache: all 55,828 publication points fell back and the
@@ -360,7 +379,7 @@ If the configuration is reloaded during a cycle, that cycle finishes with the co
 | Any TA failed | Not applied, previous result kept |
 | 0 VRPs | Not applied |
 | VRP count dropped by more than `drop-warn` (10 %) | Warning. With `hold-drop = true` the update is held |
-| SLURM file broken | That cycle is skipped without fetching / validating and not applied (exceptions suddenly disappearing would be dangerous). Status `slurm.error`, `run skipped` in history and log |
+| SLURM file broken (JSON syntax, an unknown key = typo, a missing required key, file missing) | **0.5.0**: the last SLURM that was applied keeps being used and the cycle runs as usual (new RPKI data is applied too). Status `slurm.error`, log `WARNING SLURM ...: using the last good SLURM`, `/metrics` `haetae_slurm_error` = 1. When the file is fixed, the new contents apply from the next cycle. **If the file is broken right after a restart** (no good SLURM in memory) the cycle is not applied (`run skipped`; up to 0.4.0 this was the behaviour in every case) |
 | TAL folder unreadable (`paths.tal`) | Same: the cycle is skipped and recorded in `last_run.reason` and history |
 | Otherwise | Applied: serial +1, changes kept (last 200 cycles, about 33 hours), `state/payload.gob` saved |
 
@@ -672,6 +691,7 @@ resources are rejected (the TA is trusted, but only within that scope).
 | RPKI validity of one route | `/api/v1/validity/AS64496/192.0.2.0/24` |
 | ASPA verification of an AS_PATH | `/api/v1/aspa/verify?path=64496+64497+64498` |
 | AS / prefix lookup | `/api/v1/as/<AS>`, `/api/v1/prefix/<prefix>` |
+| VRP / ASPA / router key lists, page by page | `/api/v1/vrps?as=&prefix=&match=&limit=&offset=`, `/api/v1/aspas`, `/api/v1/router-keys` |
 | Everything once, then only changes | `/json-delta`, `/json-delta?session=S&serial=N[&to=M]` |
 | Health check (load balancer / monitoring) | `/healthz` (200 or 503) |
 | Objects / CAs / expiring | `/api/v1/objects`, `/api/v1/ca?uri=`, `/api/v1/expiring?days=30` |
@@ -775,7 +795,7 @@ Use `journalctl -u haetae`. Main lines (in version 0.2.0 some messages are still
 | Enable RTR fail-over | `rtr.stale-close = 2h` (for example) -> reload; only if routers have another RP (6.5) |
 | Add a router | Add its address to `rtr.allow` -> reload; also allow it in the firewall (RTR port) |
 | Add an HTTP client | Management systems: `http.allow`; others (lookups only): `http.public` -> reload; also the firewall |
-| Local exceptions | Write a SLURM file -> `paths.slurm` -> reload (from the next cycle) |
+| Local exceptions | Keep the example SLURM (`deploy/slurm.json.example`: three filters written with documentation prefixes / AS numbers, each with a `comment`, so no real VRP is affected; examples of every entry type are in `deploy/slurm.json.sample`) as `/etc/haetae/slurm.json` and set `paths.slurm` to it (one reload, once). When needed: write the new contents to a temporary file, check it with `haetae -slurm-check FILE`, replace `/etc/haetae/slurm.json`, and it applies in the next cycle (up to 10 minutes). To start at once: `sudo systemctl kill -s USR1 --kill-whom=main haetae` (ends the wait between cycles; if a cycle is running, one more starts right after it). Check `loaded` / `filtered` / `added` in `/api/v1/slurm` and `slurm.error`. Do not delete or rename the file; remove the entries only |
 | RIR TA key rollover | Section 7.6 |
 | Enable drop protection | `validation.hold-drop = true` -> reload |
 

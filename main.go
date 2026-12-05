@@ -9,6 +9,7 @@ package main
 //                                2 단계 : TAL 부터 검증 트리, VRP / ASPA / 라우터 키 / 전체 객체 목록
 //   haetae -rsc <x.sig> [-cache <캐시> -tal <TAL 폴더> [-P <epoch>]] [파일 ...]
 //                                RSC (RFC 9323) 하나 확인 + 나열한 파일의 해시 확인 (rsc.go)
+//   haetae -slurm-check <파일>   SLURM 파일 검사만 (slurm.go)
 //   haetae -rtr-stdio <주소>     표준 입출력 <-> RTR (sshd 의 rpki-rtr subsystem 에서 실행, rtr_auth.go)
 //   haetae [-c 설정] [-t] [옵션] 4 단계 : 상주 (수집 + 검증 주기, RTR, HTTP API). -t = 한 번 돌고 끝
 //                                설정 파일 = config.go (/etc/haetae/haetae.conf, 명령줄이 우선)
@@ -32,7 +33,7 @@ import (
 
 // version : 해태 판 (상태 API, RRDP User-Agent, /metrics build_info, 공개 저장소 태그 v<판>). 판을 올릴 때 여기 한 곳만 고침.
 // 공개 (태그) 사이에는 다음 판 + "-dev" (11-02 사용자 : 0.2.0 공개 뒤 0.3.0-dev). 태그 때 -dev 를 뗌
-const version = "0.4.0"
+const version = "0.5.0"
 
 // 상주 모드 폴더 기본값 (10-31, 운영 = 전용 계정 haetae). 개발 때는 -cache data/cache -o data/out -state data/state 처럼 직접 줌.
 // -validate 는 기본값을 쓰지 않음 (-cache / -o 필수) : 시험 검증이 운영 캐시를 건드리지 않게
@@ -44,7 +45,7 @@ const (
 
 // options : 명령줄 옵션 (설정 파일 config.go 도 같은 이름으로 채움)
 type options struct {
-	parse, rscFile, failOut, cacheDir, talDir, outDir                                  *string
+	parse, rscFile, failOut, cacheDir, talDir, outDir, slurmCheck                      *string
 	constraints, ccrMode, ccrDir                                                       *string
 	ccrKeep                                                                            *time.Duration
 	workers, fetchJobs, rtrMaxConns, rtrMaxPerIP, rtrTrustedMax                        *int
@@ -66,6 +67,7 @@ func defineFlags(f *flag.FlagSet) *options {
 	o := &options{}
 	o.parse = f.String("parse", "", "파일 또는 폴더의 객체를 파싱만 함 (1 단계 시험)")
 	o.rscFile = f.String("rsc", "", "RSC (.sig) 하나 확인, 뒤에 확인할 파일들 (-cache 를 주면 체인까지)")
+	o.slurmCheck = f.String("slurm-check", "", "SLURM 파일 하나를 검사만 하고 끝 (오류면 종료 코드 1, 상주 중인 해태에는 영향 없음)")
 	o.workers = f.Int("j", runtime.NumCPU(), "동시 작업 수")
 	o.failOut = f.String("fail", "", "실패 목록을 쓸 파일 (경로<TAB>이유)")
 	o.validate = f.Bool("validate", false, "검증 트리 (2 단계 시험)")
@@ -139,6 +141,8 @@ func main() {
 		os.Exit(runParse(*o.parse, *o.workers, *o.failOut))
 	case *o.rtrStdio != "":
 		os.Exit(runRTRStdio(*o.rtrStdio))
+	case *o.slurmCheck != "":
+		os.Exit(runSLURMCheck(*o.slurmCheck))
 	case *o.rscFile != "":
 		os.Exit(runRSC(*o.rscFile, flag.Args(), *o.cacheDir, *o.talDir, *o.evalTime, *o.workers))
 	case *o.validate:

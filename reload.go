@@ -145,6 +145,13 @@ func (d *daemon) reload() error {
 	if err != nil {
 		return reloadFail(fmt.Errorf("http.public %v", err))
 	}
+	// SLURM 경로가 새로 정해지거나 바뀌었으면 파일을 지금 읽어 봄 (틀린 경로 / 깨진 파일을 다음 회차까지 모르고 있지 않게).
+	// 경로가 그대로면 안 읽음 : 파일이 깨져 있어도 다른 설정을 reload 할 수 있어야 하고, 회차가 마지막 정상 SLURM 으로 계속함
+	if nc.SLURM != "" && nc.SLURM != old.SLURM {
+		if _, err := loadSLURM(nc.SLURM); err != nil {
+			return reloadFail(fmt.Errorf("paths.slurm %v", err))
+		}
+	}
 	var newTLS *tls.Config // TLS 포트가 열려 있고 인증서가 바뀌었을 때만 새로 읽음
 	if d.rtrTLS != nil && (nc.RTRTLSCert != old.RTRTLSCert || nc.RTRTLSKey != old.RTRTLSKey || nc.RTRTLSCA != old.RTRTLSCA) {
 		if newTLS, err = rtrTLSConfig(nc.RTRTLSCert, nc.RTRTLSKey, nc.RTRTLSCA); err != nil {
@@ -201,5 +208,22 @@ func (d *daemon) applyReload(nc, old *daemonConfig, path string, rtrAllow, rtrTr
 	}
 	if len(restart) > 0 {
 		log.Printf("설정 다시 읽음 : 재시작해야 바뀌는 항목 (지금 값 유지) : %s", strings.Join(restart, ", "))
+	}
+}
+
+// runNowSignal : SIGUSR1 받기를 시작 직후에 등록 (upgradeSignal 과 같은 이유)
+func runNowSignal() chan os.Signal {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGUSR1)
+	return ch
+}
+
+// watchRunNow : SIGUSR1 = 쉬는 중인 회차 대기를 끝내고 바로 다음 회차 (돌고 있는 회차는 그대로 두고, 끝난 뒤 바로 한 번 더)
+func (d *daemon) watchRunNow(ch chan os.Signal) {
+	for range ch {
+		select {
+		case d.runNow <- struct{}{}:
+		default: // 이미 하나 쌓여 있음
+		}
 	}
 }

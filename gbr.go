@@ -33,6 +33,10 @@ func parseGBR(der []byte) (*rpkiGBR, error) {
 		return nil, err
 	}
 	g := &rpkiGBR{signedObject: so, Props: map[string]string{}}
+	// RFC 6493 6 : EE 의 자원은 inherit 로만 (거부는 아직 안 함, 경고만)
+	if ee := so.EE; ee.IPs.V4.Present && !ee.IPs.V4.Inherit || ee.IPs.V6.Present && !ee.IPs.V6.Inherit || ee.ASs.Present && !ee.ASs.Inherit {
+		ee.note("GBR EE certificate without inherit (RFC 6493 6)")
+	}
 	if len(so.Content) > maxVCardSize {
 		return nil, fmt.Errorf("vCard too large")
 	}
