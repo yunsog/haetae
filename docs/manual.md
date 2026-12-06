@@ -146,6 +146,7 @@ Value ranges given in parentheses are checked at start and on reload: an out-of-
 | `-j` | number of CPUs | `validation.workers` | next cycle | Number of parallel validation workers (1 to 1024) |
 | `-drop-warn` | `0.1` | `validation.drop-warn` | next cycle | Warn when the VRP count drops by more than this fraction compared with the previous result (0 to 1) |
 | `-hold-drop` | `false` | `validation.hold-drop` | next cycle | On such a drop, hold the update (keep serving the previous VRPs) |
+| `-strict` | `false` | `validation.strict` | restart | Reject certificates whose name breaks RFC 6487 section 4.4, like Routinator's default (strict) mode. When off, only a warning (section 6.1) |
 | `-max-start-age` | `2h` | `validation.max-start-age` | restart | At start-up, open RTR immediately if the saved set is newer than this (>= 0) |
 | `-stale-warn` | `1h` | `validation.stale-warn` | immediate | Warn (log, status `stale`, `/healthz` 503) when the served set was validated longer ago than this (>= 0, 0 = off). Section 6.5 |
 | `-P` | `0` (now) | - | - | Validation time (Unix seconds). For offline comparison |
@@ -225,6 +226,7 @@ rsync    = true                      # false = -norsync
 workers       = 32                   # default = number of CPUs
 drop-warn     = 0.1
 hold-drop     = false
+strict        = false                # (restart)
 stale-warn    = 1h                   # 0 = off
 max-start-age = 2h                   # (restart)
 
@@ -330,6 +332,15 @@ Apply the same sources in the host firewall, so access is limited in two layers.
    - SKI check: if the SKI of a certificate (TA / CA / router / object EE) is not the SHA-1 hash of its public key
      (RFC 6487 section 4.8.2), only a warning is counted: `SKI is not SHA-1 of public key` in `summary.txt` /
      `last_run.counts`, with up to 5 example URIs. The certificate is not rejected (for now)
+   - Name form (0.5.1-dev, `-strict`): the CommonName and serialNumber of issuer and subject names must be PrintableString
+     (the format RFC 6487 sections 4.4 / 4.5 require of the issuing CA: MUST. The RFC does not tell an RP to reject it, so this is off by default), exactly one CommonName, at most one serialNumber, no other attribute. **When off (default)**
+     only a wrong string type is counted as a warning (`issuer name CommonName not PrintableString (RFC 6487 4.4)`).
+     **When on**, the certificate is rejected, which is the same rule as Routinator's default (strict) mode (rpki-rs `inspect_rpki` /
+     `inspect_router`): a signed object whose EE certificate fails is rejected, and if the manifest EE fails the whole CA publication
+     point is rejected (with the usual previous-good-copy rule). Only the subject of a router certificate may also be UTF8String.
+     Haetae already accepts only DER (BER is rejected) and only the contentType / messageDigest / signingTime signed attributes, so the
+     other two strict-mode rules of Routinator already match. Takes effect after a restart
+     Snapshot 20261029 (off): 57 issuer and 2 subject warnings; 1,029,840 VRPs, no difference from rpki-client 9.9
    - Profile checks (0.5.0): things the RFCs say MUST (NOT) that Haetae used to accept are now counted as warnings only
      (nothing is rejected yet): `warn: profile: ...` in `summary.txt` / `last_run.counts`, with up to 5 example URIs.
      Resources not in canonical form (RFC 3779 2.2.3.6, 2.2.3.7, 3.2.3.4), `inherit` in a ROA EE certificate (RFC 9582 section 4), a GBR EE
@@ -476,12 +487,12 @@ executes the new file, so for systemd nothing happens (no restart; the watchdog 
 | 3 | Stops accepting RTR / HTTP connections (new ones queue in the kernel). HTTP requests in progress may finish (up to 30 s) | |
 | 4 | Each RTR connection finishes its current response and stops reading at a PDU boundary (a partly received PDU is handed over, up to 2 minutes) | |
 | 5 | Writes `state/handover.gob` (lock, listener and connection file descriptors, connection state such as the RTR version, repository back-off) and executes the new file with the same pid (options + `-resume`) | |
-| 6 | | Loads `payload.gob`: same session / serial (about 2 s) |
+| 6 | | Loads `payload.gob`: same session / serial (about 3 s) |
 | 7 | | Takes over the sockets and connections and continues reading = **pause ends** |
 | 8 | | **Validates the cached repository data without fetching** to rebuild the lookup data (objects, ca, expiring, unsafe, VRP sources) in about 40 s; the RTR set, output files and history are not touched. Only these paths answer 503 meanwhile |
 | 9 | | Runs a normal cycle (fetch + validate + apply) right after |
 
-- Pause measured with a production-size set (1.03 million VRPs): about 2 s; longer by the remaining transfer time if a
+- Pause measured in production (December 2026, 1.04 million VRPs): about 3 s (3.0 - 3.9 s); longer by the remaining transfer time if a
   connection is receiving a full set at that moment. Routers simply wait on TCP
 - Not handed over: **RTR over TLS connections** (the TLS state lives in process memory): those routers reconnect.
   Idle HTTP keep-alive connections are closed
@@ -864,6 +875,7 @@ On the Internet a few repositories are always dead for weeks, so alert on newly 
 | `validation.hold-drop` | `-hold-drop` | | `http.listen` | `-http` |
 | `validation.max-start-age` | `-max-start-age` | | `http.allow` | `-http-allow` |
 | `validation.stale-warn` | `-stale-warn` | | `http.public` | `-http-public` |
+| `validation.strict` | `-strict` | | | |
 | `rtr.stale-close` | `-stale-close` | | `http.jsonext` | `-jsonext` |
 | `rtr.max-conns` | `-rtr-max-conns` | | | |
 | `rtr.max-per-ip` | `-rtr-max-per-ip` | | | |

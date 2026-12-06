@@ -49,6 +49,7 @@ var confKeys = map[string]string{
 	"validation.workers":       "j",
 	"validation.drop-warn":     "drop-warn",
 	"validation.hold-drop":     "hold-drop",
+	"validation.strict":        "strict",
 	"validation.max-start-age": "max-start-age",
 	"validation.stale-warn":    "stale-warn",
 	"rtr.stale-close":          "stale-close",

@@ -52,7 +52,7 @@ are identical to those of rpki-client 9.9.
   drops, stale data alarm, systemd watchdog, the five RIR TALs built into the binary.
 - **Seamless upgrade** : on `SIGUSR2` the running process hands its RTR sessions
   and listening sockets to the new binary (same pid). Routers stay connected;
-  RTR pauses for about 2 seconds.
+  RTR pauses for about 3 seconds.
 - **No dependencies** : Go standard library only.
 
 Drafts followed (revisions as of 2026-12-05; checked against the code on 2026-11-18, later revisions compared by their changes only):

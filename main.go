@@ -55,7 +55,7 @@ type options struct {
 	rtrTLS, rtrTLSCert, rtrTLSKey, rtrTLSCA, rtrStdio, httpAddr, httpAllow, httpPublic *string
 	rtrRefresh, rtrRetry, rtrExpire                                                    *uint
 	interval, deltaFull, maxStartAge, staleWarn, staleClose, fetchDeadline             *time.Duration
-	jsonExt, holdDrop                                                                  *bool
+	jsonExt, holdDrop, strict                                                          *bool
 	dropWarn                                                                           *float64
 	config                                                                             *string
 	resume                                                                             *string
@@ -115,6 +115,7 @@ func defineFlags(f *flag.FlagSet) *options {
 	o.staleClose = f.Duration("stale-close", 0, "집합이 이보다 오래되면 RTR 을 닫음 = 라우터가 다른 RP 로 (0 = 끔, 쓰면 30m 이상)")
 	o.dropWarn = f.Float64("drop-warn", 0.1, "VRP 가 이 비율 넘게 줄면 경고")
 	o.holdDrop = f.Bool("hold-drop", false, "VRP 급감이면 반영 보류 (D1 보류 옵션)")
+	o.strict = f.Bool("strict", false, "인증서 이름 형식 (RFC 6487 4.4 : CN / serialNumber = PrintableString, 다른 속성 없음) 을 어기면 거부 = Routinator 기본 (strict) 과 같게. 끄면 경고만")
 	// 판 올리기 (handover.go) : 사람이 쓰는 옵션 아님. 옛 프로세스가 새 실행 파일을 부를 때
 	o.resume = f.String("resume", "", "(판 올리기 안에서만) 옛 프로세스가 넘긴 상태 파일로 이어 시작")
 	o.handoverCheck = f.Bool("handover-check", false, "(판 올리기 안에서만) 설정 / TAL 을 확인하고 상태 형식 판을 찍음")
@@ -136,6 +137,7 @@ func main() {
 	o := defineFlags(flag.CommandLine)
 	flag.Parse()
 
+	strictNames.Store(*o.strict) // 상주 모드는 설정 파일을 읽은 뒤 runDaemon 이 다시 정함
 	switch {
 	case *o.parse != "":
 		os.Exit(runParse(*o.parse, *o.workers, *o.failOut))
@@ -209,7 +211,7 @@ func buildDaemonConfig(o *options) (daemonConfig, error) {
 		RTRTLSAddr: *o.rtrTLS, RTRTLSCert: *o.rtrTLSCert, RTRTLSKey: *o.rtrTLSKey, RTRTLSCA: *o.rtrTLSCA,
 		HTTPAddr: *o.httpAddr, HTTPAllow: splitList(*o.httpAllow), HTTPPublic: splitList(*o.httpPublic), JSONExt: *o.jsonExt, DeltaFullInterval: *o.deltaFull,
 		MaxStartAge: *o.maxStartAge, DropWarn: *o.dropWarn, HoldOnDrop: *o.holdDrop, StaleWarn: *o.staleWarn, StaleClose: *o.staleClose,
-		CCRMode: *o.ccrMode, CCRKeep: *o.ccrKeep, CCRDir: *o.ccrDir,
+		CCRMode: *o.ccrMode, CCRKeep: *o.ccrKeep, CCRDir: *o.ccrDir, Strict: *o.strict,
 	}, nil
 }
 

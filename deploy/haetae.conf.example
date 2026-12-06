@@ -33,6 +33,7 @@ rsync    = true                      # fall back to rsync when RRDP keeps failin
 workers       = 32                   # validation workers (default = number of CPUs)                 option -j
 drop-warn     = 0.1                  # warn when VRPs drop by more than this fraction                option -drop-warn
 hold-drop     = false                # on such a drop, keep serving the previous VRPs                option -hold-drop
+strict        = false                # reject certificates whose name breaks RFC 6487 4.4 (CN / serialNumber must be PrintableString, no other attributes), like Routinator's default (restart)   option -strict
 stale-warn    = 1h                   # warn / status stale / healthz 503 when the set is older          option -stale-warn
 max-start-age = 2h                   # on restart, serve the saved VRPs at once if newer (restart)   option -max-start-age
 

@@ -52,6 +52,7 @@ var confFields = []confField{
 	{"validation.workers", false, func(c *daemonConfig) string { return str(c.Workers) }},
 	{"validation.drop-warn", false, func(c *daemonConfig) string { return str(c.DropWarn) }},
 	{"validation.hold-drop", false, func(c *daemonConfig) string { return str(c.HoldOnDrop) }},
+	{"validation.strict", true, func(c *daemonConfig) string { return str(c.Strict) }},
 	{"validation.max-start-age", true, func(c *daemonConfig) string { return str(c.MaxStartAge) }},
 	{"validation.stale-warn", false, func(c *daemonConfig) string { return str(c.StaleWarn) }},
 	{"rtr.max-conns", false, func(c *daemonConfig) string { return str(c.RTRMaxConns) }},
@@ -80,6 +81,7 @@ var confFields = []confField{
 func keepRestartFields(nc, old *daemonConfig) {
 	nc.CacheDir, nc.OutDir, nc.StateDir = old.CacheDir, old.OutDir, old.StateDir
 	nc.MaxStartAge = old.MaxStartAge
+	nc.Strict = old.Strict
 	nc.RTRAddr, nc.RTRAuth, nc.RTRTLSAddr = old.RTRAddr, old.RTRAuth, old.RTRTLSAddr
 	nc.HTTPAddr = old.HTTPAddr
 }

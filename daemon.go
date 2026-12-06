@@ -73,6 +73,7 @@ type daemonConfig struct {
 	CCRMode           string        // CCR 출력 (ccr.go) : off | latest | daily | hourly | cycle
 	CCRKeep           time.Duration // CCR 보관 기간 (0 = 지우지 않음)
 	CCRDir            string        // CCR 보관 폴더 (빈 값 = <OutDir>/ccr)
+	Strict            bool          // 이름 형식 위반 인증서를 거부 (cert.go strictNames). 재시작해야 바뀜
 
 	// Reload : systemctl reload (SIGHUP) 때 명령줄 + 설정 파일을 다시 읽어 새 값을 만듦 (main.go). nil = reload 안 됨
 	Reload func() (daemonConfig, string, error) `json:"-"`
@@ -203,6 +204,7 @@ func privateState(lf *os.File, stateDir string) {
 
 // runDaemon : 상주. resume = 판 올리기로 옛 프로세스가 넘긴 상태 파일 (handover.go, 없으면 "")
 func runDaemon(cfg daemonConfig, once bool, resume string) int {
+	strictNames.Store(cfg.Strict)
 	for _, d := range []string{cfg.CacheDir, cfg.OutDir, cfg.StateDir} {
 		if err := os.MkdirAll(d, 0755); err != nil {
 			log.Print(err)

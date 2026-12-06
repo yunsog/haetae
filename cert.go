@@ -20,8 +20,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
+	"unicode/utf8"
 )
 
 type certKind int
@@ -231,6 +234,9 @@ func parseCertOpt(der []byte, wantEE, eeNoSIA bool) (*rpkiCert, error) {
 		err = c.checkRouter(ipExt, asExt)
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := c.checkNameForms(x); err != nil {
 		return nil, err
 	}
 	c.checkProfileWarns(sia)
@@ -649,4 +655,112 @@ func (c *rpkiCert) checkName(raw []byte, which string) {
 	case other > 0:
 		c.note(which + " name with other attributes (RFC 6487 4.4 does not forbid)")
 	}
+}
+
+// strictNames : -strict (설정 validation.strict). 켜면 이름 형식 (아래 nameFormErr) 을 어긴 인증서를 거부 =
+// Routinator 의 기본 (strict) 과 같음. 끄면 (기본) 문자열 종류 위반은 경고만. 시작 때 한 번 정함
+var strictNames atomic.Bool
+
+// errNameType : CommonName / serialNumber 가 PrintableString 이 아님 (RFC 6487 4.4). 경고 대상은 이것만 (나머지는 checkName 이 이미 경고)
+var errNameType = errors.New("not PrintableString (RFC 6487 4.4)")
+
+// printableOK : PrintableString 에 쓸 수 있는 글자 (X.680 : A-Z a-z 0-9 공백 ' ( ) + , - . / : = ?)
+func printableOK(b []byte) bool {
+	for _, c := range b {
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case strings.IndexByte(" '()+,-./:=?", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// nameStringOK : 이름 속성 값이 PrintableString 인가. allowUTF8 (라우터 인증서의 주체) 는 UTF8String 도 허용
+func nameStringOK(v derNode, allowUTF8 bool) bool {
+	switch {
+	case v.is(tagPrintableString) && !v.Constructed:
+		return printableOK(v.Body)
+	case allowUTF8 && v.is(tagUTF8String) && !v.Constructed:
+		return utf8.Valid(v.Body)
+	}
+	return false
+}
+
+// nameFormErr : Routinator strict (rpki-rs 0.20.1 x509.rs inspect_rpki / inspect_router) 와 같은 이름 규칙
+//   - CommonName 정확히 하나, serialNumber 최대 하나
+//   - 그 밖의 속성 없음 (rpki-rs 는 읽지 않은 값이 남으면 오류 : bcder content.exhausted)
+//   - 둘 다 PrintableString. 라우터 인증서의 주체만 UTF8String 도 허용
+func nameFormErr(raw []byte, allowUTF8 bool) error {
+	top, err := derOne(raw)
+	if err != nil {
+		return err
+	}
+	rdns, err := derChildren(top, 32)
+	if err != nil {
+		return err
+	}
+	var cn, serial int
+	for _, rdn := range rdns {
+		atvs, err := derChildren(rdn, 32)
+		if err != nil {
+			return err
+		}
+		for _, atv := range atvs {
+			f, err := derChildren(atv, 2)
+			if err != nil || len(f) != 2 {
+				return fmt.Errorf("bad name attribute")
+			}
+			oid, err := derOIDOf(f[0])
+			if err != nil {
+				return err
+			}
+			switch {
+			case oid.Equal(asn1.ObjectIdentifier{2, 5, 4, 3}):
+				if cn++; cn > 1 {
+					return fmt.Errorf("multiple CommonName")
+				}
+				if !nameStringOK(f[1], allowUTF8) {
+					return fmt.Errorf("CommonName %w", errNameType)
+				}
+			case oid.Equal(asn1.ObjectIdentifier{2, 5, 4, 5}):
+				if serial++; serial > 1 {
+					return fmt.Errorf("multiple serialNumber")
+				}
+				if !nameStringOK(f[1], allowUTF8) {
+					return fmt.Errorf("serialNumber %w", errNameType)
+				}
+			default:
+				return fmt.Errorf("attribute %s besides CommonName / serialNumber", oid)
+			}
+		}
+	}
+	if cn == 0 {
+		return fmt.Errorf("no CommonName")
+	}
+	return nil
+}
+
+// checkNameForms : 발급자 / 주체 이름 형식. 종류 (CA / EE / 라우터) 가 정해진 뒤에 부름.
+// strict 면 위반 = 거부, 아니면 문자열 종류 위반만 경고 (개수 / 다른 속성은 checkName 이 경고)
+func (c *rpkiCert) checkNameForms(x *x509.Certificate) error {
+	for _, n := range []struct {
+		raw   []byte
+		which string
+		utf8  bool
+	}{
+		{x.RawIssuer, "issuer", false},
+		{x.RawSubject, "subject", c.Kind == kindRouter},
+	} {
+		err := nameFormErr(n.raw, n.utf8)
+		switch {
+		case err == nil:
+		case strictNames.Load():
+			return fmt.Errorf("%s name (strict): %w", n.which, err)
+		case errors.Is(err, errNameType):
+			c.note(n.which + " name " + err.Error())
+		}
+	}
+	return nil
 }

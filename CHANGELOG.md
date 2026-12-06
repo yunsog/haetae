@@ -41,6 +41,18 @@
   `vrps_per_ta_v6`, and the metric `haetae_vrps_by_family{family}`.
 - Per-TA counts in the status `last_run`: `aspas_per_ta`,
   `router_keys_per_ta` and `cas_per_ta` (valid CA certificates).
+- `-strict` (`validation.strict`, off by default; restart to change): rejects a
+  certificate whose issuer or subject name breaks the format that RFC 6487
+  sections 4.4 and 4.5 require of the issuing CA (the RFC does not tell an RP to
+  reject it), following Routinator's default (strict) mode: exactly one CommonName, at
+  most one serialNumber, no other attribute, both PrintableString (only the
+  subject of a router certificate may also be UTF8String). A signed object whose
+  EE certificate fails is rejected; if the manifest EE fails, the whole
+  publication point is (with the usual previous-good-copy rule). When off, a
+  CommonName or serialNumber that is not PrintableString is only counted as the
+  warning `issuer name ... not PrintableString (RFC 6487 4.4)`. Some CAs use
+  UTF8String there; Routinator in its default mode rejects their objects,
+  Haetae and rpki-client accept them unless `-strict` is on.
 
 ### Fixes
 
@@ -48,6 +60,10 @@
   and issuer (AKI). With the public key alone, a certificate from another
   issuer that carries the same key and points to another manifest name gave a
   false warning in every cycle.
+- A child CA with inherited resources that was first reached through a wrong
+  path was missing from the right path; the same-CA decision now also uses the
+  actual resources. Certificates that point to the same publication point (three
+  or more) are found through an index.
 
 ## 0.4.0 (2026-11-20)
 
