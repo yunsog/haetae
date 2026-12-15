@@ -356,13 +356,21 @@ so the history survives restarts.
   "announced": 5, "withdrawn": 2,
   "vrps_per_ta": {"afrinic": 32048, "apnic": 300748, "arin": 277413, "lacnic": 46108, "ripe": 374303},
   "rejected": {"cer": 23, "mft": 85, "roa": 23},
-  "repos_failed": 21, "unsafe_vrps": 98, "downloaded_mb": 16, "mem_mb": 5200}
+  "repos_failed": 21, "unsafe_vrps": 98, "strict_violations": 38, "downloaded_mb": 16, "mem_mb": 5200}
 ]}
 ```
 
 `repos_failed` counts repositories whose result is not `ok`
 (`fallback-old`, `fallback-rsync` and `failed`). `reason` appears when not
 empty.
+
+`strict_violations` is the number of certificates whose issuer or subject name
+breaks the name form rules (CommonName and serialNumber are PrintableString,
+exactly one CommonName, at most one serialNumber, no other attributes), i.e.
+those that would be rejected if `-strict` were on. Counted with `-strict` off
+(the default), once per certificate. With `-strict` on such certificates are
+rejected, so the value is 0 (see `rejected`). Lines written by older versions
+have no such field and read as 0.
 
 #### GET /metrics
 
@@ -635,7 +643,7 @@ curl -s localhost:8323/api/v1/validity/AS13335/1.1.1.0/24
 #### GET /api/v1/aspa/verify
 
 Verifies one AS_PATH against the served ASPA data (union of all TAs, after
-SLURM), following draft-ietf-sidrops-aspa-verification-32, sections 5.3 to
+SLURM), following draft-ietf-sidrops-aspa-verification-33, sections 5.3 to
 5.6. This is a lookup tool that shows what an ASPA-capable router would
 decide.
 
@@ -815,6 +823,18 @@ below.
 | `tak` | `current`, `predecessor`, `successor` (key identifiers) |
 | `mft` | `number`, `files`; `fallback: true` when the fetched manifest failed and the last valid copy of the publication point was used (RFC 9286 section 6.7, daemon mode only) |
 | `crl` | `revoked` |
+
+Asking for exactly one object (`uri=` equal to that object's URI, one result; 0.6.0-dev) adds detail fields to `summary`. They are built from the cached object file (only if its SHA-256 matches), so list queries do not have them; if the file cannot be read, only `detail_error` is added:
+
+| Type | Added fields |
+|---|---|
+| signed objects (`roa` `asa` `gbr` `spl` `tak` `mft`) | `ee` `{serial, ski, aki (upper-case hex), not_before, not_after, issuer, subject}` |
+| names `issuer` / `subject` | `{cn, cn_type, serialNumber, serialNumber_type, other_attrs}`; type is `PrintableString`, `UTF8String`, `IA5String`, ...; `other_attrs` = OIDs of any attribute besides CommonName / serialNumber. A `cer` gets the same fields (`serial`, `ski`, `aki`, `not_before`, `not_after`, `issuer`, `subject`); `/api/v1/ca` too |
+| `mft` | `number`, `files_list` `[{name, sha256, file, object}]` in manifest order (`sha256` = as listed in the manifest, `file` = the file in the folder: `ok`, `hash_mismatch`, `missing`, `not_checked`; `object` = its validation result `valid` / `rejected` / empty), `files_truncated` (over 20,000 entries) |
+| `crl` | `crl_number`, `revoked_total`, `revoked_matched`, `revoked_offset`, `revoked_list` `[{serial, date}]`; query `revoked_limit` (default 1000, max 5000), `revoked_offset`, `revoked_serial` (one hex serial) |
+
+The manifest object now has `sha256` too.
+
 
 #### GET /api/v1/objects
 

@@ -296,10 +296,19 @@ Apply the same sources in the host firewall, so access is limited in two layers.
      the base64 limit derived from it (about 54 MB = twice the base64 size of 20 MB), before it is loaded into memory
    - Repository addresses: notify URIs are normalised (lower-case host, no `:443`), so the same repository written differently
      is fetched once. A notify URI with a query, fragment or user info is not used (rsync instead, warning
-     `rpkiNotify not usable, using rsync`). At most 1,000 different repositories below one TA (more: the CA is rejected)
+     `rpkiNotify not usable, using rsync`). At most 1,000 different repositories below one TA (more: the CA is rejected,
+     `too many repositories under TA ... (max 1000 new)`). Since 0.6.0 the limit applies only to repositories never fetched
+     before: a repository with an RRDP state file or an rsync module folder is always fetched. Before, the limit was first come,
+     first served, so a CA issuing enough child CAs with distinct repositories could push out genuine repositories processed later
+   - Slow responses (0.6.0): while an RRDP file is downloaded, the amount received is checked every 60 seconds; below 1 kB/s
+     (including nothing at all) the transfer is aborted and counted as a failure (back-off from the next cycle). Before, a
+     repository trickling bytes could hold a fetch slot for the full 5 minutes. rsync has `--timeout=60` and the 5-minute limit only
+   - gzip (0.6.0): compressed responses are decompressed by Haetae, and the transfer is aborted when the decompressed size exceeds
+     50 times the received size (not checked below 1 MB). Before, Go decompressed transparently and the size limit (4 GB for a
+     snapshot) applied after decompression, so a few MB of gzip could fill a 4 GB temporary file (gzip bomb)
    - Fetch deadline `fetch.deadline` (default 20 minutes): repositories not reached by then are not fetched and are validated
      from previous data; fetches in progress get the remaining time. They are reported as `skipped` and do not count as failures
-   - Disk: if less than 10 GB is free on the cache file system at the start of a cycle, new repositories (never fetched before)
+   - Disk: if less than 10 GB or fewer than 1,000,000 inodes are free on the cache file system (checked at the start of a cycle and again just before a new repository is fetched), new repositories (never fetched before)
      are not fetched (log `WARNING low disk`)
    - Cleanup: after a cycle in which all TAs completed, repositories in `cache/rrdp/` and `cache/rsync/` not used by any cycle
      for 3 days are removed (log `cache: removed N repositories unused for 72h0m0s`)
@@ -375,6 +384,20 @@ Apply the same sources in the host firewall, so access is limited in two layers.
      used: only the files within that path's resources are processed again, the rest is one warning
      `publication point shared by several CA certificates, objects outside resources skipped`. This stops a flood of rogue
      certificates from stalling a cycle (synthetic test: 2,000 ROAs with 100 rogue certificates, 18.6 s -> 1 s)
+   - 0.6.0: when several CA certificates with the same key (public key and SKI) point to different manifests (only the file
+     name differs, so the index above is not shared) that all list the same objects, each object was checked once per path
+     (paths x objects signature checks). Now, once a key has two or more paths, the path-independent result of each object
+     (parsing, issuer check, revocation, validity) is kept by (key, CRL, object hash) and reused on the other paths. An object
+     outside the path's resources is not processed, warning `objects listed under several CA certificates with the same key,
+     objects outside resources skipped`; one inside adds its VRPs / ASPA without parsing or signature checks and is listed
+     in the object list only once, warning `objects listed under several CA certificates with the same key, checked once`
+     (one line per CA). Synthetic test, 512 CA certificates x 512 objects: 21 s -> 1.8 s, 1024 x 1024: 6 s. What remains
+     per path is reading the manifest and checking file hashes (in proportion to the listed entries)
+   - 0.6.0: a path that reaches the same publication point (the key above) with the same TA and the same effective resources
+     again is skipped, warning `publication point already processed with the same resources, skipped`. Its result (VRPs, child
+     CAs) is the same as the earlier path's; only the expiry may differ, so a path with a later expiry is processed again (at
+     most twice). This stops layers of same-key certificates with inherited resources from costing n^3 per layer (synthetic
+     test, n = 64 with 4 layers: 7.45 s -> 0.37 s). Only a CA certified for those resources can create such a path
    - Stored copies of CAs not seen in a cycle are removed, only when all TAs completed (log `valid: removed N stale publication points`)
    - Daemon (and `-t`) mode only. `-validate` (offline comparison) does not use it, like `rpki-client -n`.
      Tested on a real snapshot with an empty repository cache: all 55,828 publication points fell back and the
@@ -768,11 +791,12 @@ Use `journalctl -u haetae`. Main lines (in version 0.2.0 some messages are still
 | cycle | `valid: removed 12 stale publication points` | Stored valid copies of CAs that no longer exist were removed (6.1) |
 | cycle | `run 1m12s: vrps 1030362 vaps 3925 keys 3 +4 -1 serial 142 repos map[...] 13MB applied=true` | Cycle summary (duration, counts, added / removed, repository results, bytes fetched, applied or not) |
 | cycle | `WARNING run deadline 20m0s: 37 repositories not fetched (using previous data)` | Repositories skipped because of the fetch deadline (6.1) |
-| cycle | `WARNING low disk: 8123 MB free under /var/lib/haetae/cache (< 10240 MB), new repositories are not fetched` | Low disk space (6.1) |
+| cycle | `WARNING low disk: 8123 MB free, 52000000 inodes free under /var/lib/haetae/cache (< 10240 MB or < 1000000 inodes), new repositories are not fetched` | Low disk space (6.1) |
 | cycle | `WARNING rrdp https://.../notification.xml: delta 4512 hash changed in session ... (RFC 9697 desync), taking snapshot` | The repository server changed a delta it had already published (RFC 9697). Haetae re-syncs that repository from the snapshot; no action needed |
 | cycle | `cache: removed 3 repositories unused for 72h0m0s` | Cleanup of unused repository directories (6.1) |
 | cycle | `slow run 10m25s: slowest repos https://.../notification.xml rrdp ok 5m0s, ...` | Cycle longer than 3 minutes: the five repositories that took longest to fetch (over 1 s only, longest first). `(none over 1s, ...)` means validation was slow |
-| cycle | `... applied=false TA failed [...], keep previous` / `WARNING VRP drop ...` | Not applied / drop warning (6.2) |
+| cycle | `... applied=false TA failed [...], keep previous` / `WARNING VRP drop ...` / `WARNING VRP surge 1000000 -> 1300000` | Not applied / drop warning / surge warning (applied anyway; the set grew by more than 20 % in one cycle) (6.2) |
+| cycle | `WARNING withdrawn 696 VRPs, by publication point (old source -> this run's manifest) :` followed by lines `count  directory  [manifest state]` | When 100 or more VRPs disappear in one cycle: the five publication points the removed VRPs came from (state = `mft valid` / `mft rejected: <reason>` / `not in this run`; `(unknown source)` = SLURM etc.) |
 | cycle | `WARNING TA key rollover announced (TAK, update TAL): ...` | A TA announced its next key; update the TAL (7.6) |
 | cycle | `run skipped: SLURM /etc/haetae/slurm.json: ..., keep previous (serial 401)` | Cycle skipped because of a TAL / SLURM / constraints directory error (6.2) |
 | start | `constraints (/etc/haetae/constraints): apnic.constraints, ...` / `WARNING constraints file rejected (not used): ...` | TA constraints files in use / not usable (7.6) |

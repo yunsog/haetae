@@ -117,6 +117,9 @@ type fetcher struct {
 	// 회차 기한 (fetch.deadline, 0 = 없음, 11-05) : reset 때부터 이만큼 지나면 남은 저장소는 받지 않고 직전 데이터로 (repo_guard.go)
 	RunDeadline time.Duration
 	LowDisk     bool // 디스크가 모자람 (checkDisk) : 새 저장소는 받지 않음
+	// 최소 받는 속도 (httpguard.go) : RateWindow 마다 MinRate (바이트 / 초) 보다 느리면 끊음. 0 = 감시 안 함
+	MinRate    int64
+	RateWindow time.Duration
 
 	client *http.Client
 	tmpDir string
@@ -139,6 +142,8 @@ func newFetcher(cacheDir string, concurrency int) (*fetcher, error) {
 		CacheDir:           cacheDir,
 		RsyncBin:           "/usr/bin/rsync",
 		Timeout:            5 * time.Minute,
+		MinRate:            1024,
+		RateWindow:         time.Minute,
 		FallbackAfter:      time.Hour,
 		FallbackAfterLarge: 3 * time.Hour,
 		Logf:               log.Printf,
@@ -380,7 +385,7 @@ func (f *fetcher) ensureRRDP(notify string) (string, bool) {
 		_, statePath := rrdpPaths(f.CacheDir, notify)
 		_, serr := os.Stat(statePath)
 		// held = 이 저장소 탓이 아닌 이유로 받지 않음 (회차 기한, 새 저장소인데 디스크 부족) : 연속 실패로 세지 않음
-		held := skip.IsZero() && (f.pastDeadline() || (f.LowDisk && serr != nil))
+		held := skip.IsZero() && (f.pastDeadline() || (serr != nil && f.lowNow()))
 		switch {
 		case held:
 			dir, _ = rrdpPaths(f.CacheDir, notify)
@@ -470,7 +475,7 @@ func (f *fetcher) ensureRsync(repo string) (string, bool) {
 		var err error
 		skip, h := f.skipUntil(hkey)
 		_, derr := os.Stat(rsyncDir(f.CacheDir, key))
-		held := skip.IsZero() && (f.pastDeadline() || (f.LowDisk && derr != nil)) // rrdp 와 같음 : 연속 실패로 세지 않음
+		held := skip.IsZero() && (f.pastDeadline() || (derr != nil && f.lowNow())) // rrdp 와 같음 : 연속 실패로 세지 않음
 		switch {
 		case held:
 			err = errLowDisk

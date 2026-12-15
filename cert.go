@@ -70,6 +70,7 @@ type rpkiCert struct {
 
 	SKI, AKI []byte   // 키 식별자 (AKI 는 TA 면 없을 수 있음)
 	Warns    []string // RFC 6487 프로파일과 다른 점 (거부는 아니고 경고만, validator.warnCert 가 로그 / 개수로)
+	NameViol bool     // 이름 형식 위반 (nameFormErr 오류). -strict 를 켜면 거부될 인증서 (끄면 개수만 셈, history strict_violations)
 	SKIBad   bool     // SKI 가 공개 키의 SHA-1 이 아님 (RFC 6487 4.8.2). 지금은 경고만 (11-02, 거부는 보류)
 
 	// SIA (Subject Information Access)
@@ -754,6 +755,9 @@ func (c *rpkiCert) checkNameForms(x *x509.Certificate) error {
 		{x.RawSubject, "subject", c.Kind == kindRouter},
 	} {
 		err := nameFormErr(n.raw, n.utf8)
+		if err != nil {
+			c.NameViol = true
+		}
 		switch {
 		case err == nil:
 		case strictNames.Load():

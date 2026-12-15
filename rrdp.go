@@ -140,6 +140,7 @@ func saveRRDPState(p string, s *rrdpState) error {
 func newHTTPClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.DisableCompression = true // gzip 은 httpGetCond 가 직접 풂 (비율 상한, httpguard.go)
 	tr.MaxIdleConnsPerHost = 4
 	return &http.Client{
 		Transport: tr,
@@ -165,11 +166,14 @@ func (f *fetcher) httpGet(ctx context.Context, u string, max int64, wantHash str
 // httpGetCond : httpGet + 조건부 GET. etag / lastMod 를 주면 If-None-Match / If-Modified-Since,
 // 304 면 errNotModified. 돌려주는 헤더 = 응답의 ETag / Last-Modified 를 읽으려고
 func (f *fetcher) httpGetCond(ctx context.Context, u string, max int64, wantHash, etag, lastMod string) (string, http.Header, error) {
+	ctx, cancel := context.WithCancel(ctx) // 느린 응답 감시가 끊을 때 (httpguard.go)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return "", nil, err
 	}
 	req.Header.Set("User-Agent", "haetae/"+version)
+	req.Header.Set("Accept-Encoding", "gzip")
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
@@ -199,11 +203,27 @@ func (f *fetcher) httpGetCond(ctx context.Context, u string, max int64, wantHash
 	if err != nil {
 		return "", nil, err
 	}
+	// 느린 응답 감시 + gzip 은 비율을 보며 풂 (httpguard.go). 해시 / 크기 상한은 푼 내용에
+	raw := &countReader{r: resp.Body}
+	stopWatch := watchSlow(cancel, raw, f.MinRate, f.RateWindow)
+	var body io.Reader = raw
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		g, gerr := newGzipGuard(raw)
+		if gerr != nil {
+			stopWatch()
+			tmp.Close()
+			os.Remove(tmp.Name())
+			return "", nil, gerr
+		}
+		body = g
+	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, max+1))
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(body, max+1))
 	tmp.Close()
-	if err != nil {
-		err = &netError{err: err} // 받는 도중 끊김
+	if stopWatch() {
+		err = &netError{err: fmt.Errorf("%w (< %d B/s for %s)", errTooSlow, f.MinRate, f.RateWindow)}
+	} else if err != nil {
+		err = &netError{err: err} // 받는 도중 끊김 (gzip 비율 초과도 여기 : 다음 회차에 다시)
 	} else if n > max {
 		err = fmt.Errorf("too large (> %d)", max)
 	}
@@ -476,6 +496,7 @@ type rrdpOp struct {
 	Hash    string
 	Path    string // dir 아래 파일 경로
 	Data    []byte // publish 내용
+	Skip    bool   // 객체 크기 상한 (maxObjectSize) 을 넘는 publish = 그 파일만 받지 않음 (저장소 전체를 버리지 않음)
 }
 
 // parseRRDPFile : snapshot / delta XML 을 흘려 읽으며 요소마다 fn 을 부름 (파일은 건드리지 않음)
@@ -534,14 +555,21 @@ func parseRRDPFile(path, kind, session string, serial uint64, dir string, fn fun
 			if isSnapshot && el.Hash != "" {
 				return count, fmt.Errorf("snapshot publish with hash")
 			}
-			data, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(el.Data), ""))
+			text := strings.Join(strings.Fields(el.Data), "")
+			op.Publish = true
+			if len(text)/4*3 > maxObjectSize+3 {
+				op.Skip = true // 풀기 전에 크기로 거름
+				break
+			}
+			data, err := base64.StdEncoding.DecodeString(text)
 			if err != nil {
 				return count, fmt.Errorf("publish %s: base64: %w", el.URI, err)
 			}
 			if len(data) > maxObjectSize {
-				return count, fmt.Errorf("publish %s: too large", el.URI)
+				op.Skip = true
+				break
 			}
-			op.Publish, op.Data = true, data
+			op.Data = data
 		case se.Name.Local == "withdraw" && !isSnapshot:
 			if el.Hash == "" {
 				return count, fmt.Errorf("withdraw %s without hash", el.URI)
@@ -562,6 +590,9 @@ func parseRRDPFile(path, kind, session string, serial uint64, dir string, fn fun
 // applySnapshotFile : snapshot 을 (새) 폴더 dir 에 씀
 func applySnapshotFile(path, session string, serial uint64, dir string) (int, error) {
 	return parseRRDPFile(path, "snapshot", session, serial, dir, func(op rrdpOp) error {
+		if op.Skip {
+			return nil // 너무 큰 파일 하나만 빠짐 (rsync --max-size 와 같음). 그 파일을 나열한 manifest 는 파일 없음으로 직전 정상본
+		}
 		return writeFileAtomic(op.Path, op.Data)
 	})
 }
@@ -579,12 +610,17 @@ func applyDeltaFile(path, session string, serial uint64, dir string) (count int,
 		return 0, false, err
 	}
 	type staged struct {
-		op  rrdpOp
-		tmp string // publish 내용 임시 파일
+		op   rrdpOp
+		tmp  string // publish 내용 임시 파일
+		skip bool   // 너무 큰 publish = 기존 파일만 지우고 새 내용은 받지 않음 (없어도 오류 아님)
 	}
 	var ops []staged
 	after := map[string]string{} // 이 delta 에서 이미 나온 URI -> 적용 뒤 해시 ("" = 없음)
 	count, err = parseRRDPFile(path, "delta", session, serial, dir, func(op rrdpOp) error {
+		skip := op.Skip
+		if skip {
+			op.Publish = false // 받지 않으니 적용 뒤에는 없는 파일 (해시 확인은 기존 파일 기준 그대로)
+		}
 		check := func() error { return checkExisting(op.Path, op.Hash) }
 		if h, ok := after[op.URI]; ok {
 			check = func() error { return checkHash(h, op.Hash) }
@@ -600,7 +636,7 @@ func applyDeltaFile(path, session string, serial uint64, dir string) (count int,
 			}
 			return fmt.Errorf("withdraw %s: %w", op.URI, err)
 		}
-		st := staged{op: op}
+		st := staged{op: op, skip: skip}
 		if op.Publish {
 			st.tmp = filepath.Join(stage, strconv.Itoa(len(ops)))
 			if err := os.WriteFile(st.tmp, op.Data, 0644); err != nil {
@@ -622,7 +658,7 @@ func applyDeltaFile(path, session string, serial uint64, dir string) (count int,
 			if err := os.Rename(st.tmp, st.op.Path); err != nil {
 				return count, true, err
 			}
-		} else if err := os.Remove(st.op.Path); err != nil {
+		} else if err := os.Remove(st.op.Path); err != nil && !(st.skip && os.IsNotExist(err)) {
 			return count, true, err
 		}
 	}

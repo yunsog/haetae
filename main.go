@@ -33,7 +33,7 @@ import (
 
 // version : 해태 판 (상태 API, RRDP User-Agent, /metrics build_info, 공개 저장소 태그 v<판>). 판을 올릴 때 여기 한 곳만 고침.
 // 공개 (태그) 사이에는 다음 판 + "-dev" (11-02 사용자 : 0.2.0 공개 뒤 0.3.0-dev). 태그 때 -dev 를 뗌
-const version = "0.5.0"
+const version = "0.6.0"
 
 // 상주 모드 폴더 기본값 (10-31, 운영 = 전용 계정 haetae). 개발 때는 -cache data/cache -o data/out -state data/state 처럼 직접 줌.
 // -validate 는 기본값을 쓰지 않음 (-cache / -o 필수) : 시험 검증이 운영 캐시를 건드리지 않게

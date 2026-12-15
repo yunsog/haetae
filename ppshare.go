@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ppShare : 열쇠 하나에 들어온 경로들
@@ -64,6 +65,51 @@ func ppShareKey(ctx *caCtx) string {
 		h.Write([]byte{0})
 	}
 	return string(h.Sum(nil))
+}
+
+// ppResKey : 같은 publication point (ppShareKey) + TA + 실제 자원 = 처리 결과가 같은 경로 (체인 시각만 다름).
+// 12-15 : 같은 키의 CA 인증서 n 장이 층마다 inherit 로 자원을 물려받으면 이런 경로가 n 개씩 생겨, 자식 n 장을
+// n 번씩 다시 처리 = 층마다 n^3 (quad_test.go TestMultiIssuerLayers, n = 64 / 4 층 = 7 초, 공격자가 낸 인증서는 n x 층 수)
+func ppResKey(ctx *caCtx) string {
+	h := sha256.New()
+	h.Write([]byte(ppShareKey(ctx)))
+	h.Write([]byte(ctx.TA))
+	h.Write([]byte{0})
+	writeResources(h, ctx.IPs, ctx.ASs)
+	return string(h.Sum(nil))
+}
+
+// maxResRedo : 같은 ppResKey 로 다시 온 경로를 다시 처리하는 횟수 (만료가 더 늦을 때만). 공격자가 만료를 점점 늦춰
+// 내도 많아야 이만큼
+const maxResRedo = 2
+
+// resSeen : ppResKey 하나에 처리한 경로의 가장 늦은 만료 + 다시 처리한 횟수
+type resSeen struct {
+	exp  time.Time
+	redo int
+}
+
+// sameResources : 이 경로를 건너뛸지. 처음이거나, 만료가 더 늦고 다시 처리한 횟수가 남았으면 false (처리함).
+// 건너뛰어도 VRP / 자식 CA 는 앞 경로가 같은 것을 냄 (자원 / publication point / TA 가 같음). 다른 것은 만료 시각뿐이고,
+// 같은 자원으로 경로를 만들 수 있는 것은 그 자원을 인증받은 CA 뿐이라 남의 결과를 가리지 못함
+func (v *validator) sameResources(ctx *caCtx) bool {
+	k := ppResKey(ctx)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.ppRes == nil {
+		v.ppRes = map[string]*resSeen{}
+	}
+	rs := v.ppRes[k]
+	switch {
+	case rs == nil:
+		v.ppRes[k] = &resSeen{exp: ctx.Expires}
+		return false
+	case ctx.Expires.After(rs.exp) && rs.redo < maxResRedo:
+		rs.exp = ctx.Expires
+		rs.redo++
+		return false
+	}
+	return true
 }
 
 // sharePP : 이 경로가 열쇠의 몇 번째인지
@@ -150,8 +196,10 @@ func (v *validator) processShared(ctx caCtx, sh *ppShare) {
 	}
 	v.caStart(&ctx, ix.mft, ix.mftDER, ix.crl, ix.crlURI, ix.fallback)
 	ch := v.chainOf(&ctx, ix.mft, ix.crl)
+	ctx.memo = v.memoPrefix(c, ix.crl, ix.crlURI)
 
 	skipped := 0
+	var ms memoStat
 	for i := range ix.files {
 		f := &ix.files[i]
 		if !f.relevant(&ctx) {
@@ -166,8 +214,9 @@ func (v *validator) processShared(ctx caCtx, sh *ppShare) {
 			v.reject(f.ext, f.uri, ctx.TA, ctx.URI, err)
 			continue
 		}
-		v.processFile(&ctx, ix.crl, ix.crlURI, mftEntry{f.name, f.uri, data}, f.ext, ch, nil)
+		ms.add(v.processFile(&ctx, ix.crl, ix.crlURI, mftEntry{f.name, f.uri, data, f.hash}, f.ext, ch, nil))
 	}
+	v.memoWarn(&ctx, ms, len(ix.files))
 	if skipped > 0 {
 		v.warn("publication point shared by several CA certificates, objects outside resources skipped",
 			fmt.Sprintf("%s via %s: %d of %d", c.Manifest, ctx.URI, skipped, len(ix.files)))

@@ -1,5 +1,50 @@
 # Changes
 
+## 0.6.0 (2026-12-15)
+
+Most of this release is about denial-of-service resistance of validation and
+fetching. **Upgrading from 0.5.0 or older is recommended.** The validation
+result is unchanged: on the same input the VRPs and router keys are identical
+to 0.5.0 and to rpki-client.
+
+### Security
+
+- Validation no longer repeats work for CA certificates that carry the same key
+  and point to different manifests listing the same objects. Each object is
+  checked once per key instead of once per path; before, the work grew with the
+  product of the number of such certificates and the number of objects (a
+  synthetic repository with 1,024 x 1,024 took 75 seconds, it takes about 6
+  now). Same-key certificates across several levels of `inherit` resources are
+  handled the same way.
+- Fetching cuts slow responses: an RRDP transfer that stays under 1 kB/s for a
+  minute is aborted (and counts as a failure with the usual back-off). A gzip
+  body that expands to more than 50 times its compressed size is rejected.
+- The limit of 1,000 repositories per TA applies only to repositories not
+  fetched before, so a CA that announces many new repositories cannot push out
+  repositories that are already being fetched.
+- A single object above the size limit (20 MB) in an RRDP snapshot or delta is
+  skipped on its own; before, it made the whole snapshot or delta fail, which
+  also blocked the other publication points in the same repository. The
+  publication point that lists the skipped file uses its last good copy.
+- New repositories are not fetched when fewer than 1,000,000 inodes are free
+  on the cache file system (in addition to the 10 GB of free space rule),
+  checked at the start of a cycle and again before each new repository.
+- Regression tests for the broken inputs that crashed other validators in
+  published research (`attack_test.go`).
+
+### New
+
+- A warning `VRP surge a -> b` when the VRPs grow by more than 20 % in one
+  cycle (the cycle is still applied).
+- When 100 or more VRPs disappear in one cycle, the log names the top five
+  publication points they came from, with the state of their manifest.
+- `/api/v1/history` carries `strict_violations` per cycle: the number of
+  certificates that `-strict` would reject (counted when strict is off).
+- `/api/v1/objects?uri=` (one object) gives details: EE certificate (serial,
+  SKI, AKI, validity), issuer and subject names with their string types, the
+  manifest file list with the state of each file, and the CRL number and
+  revoked list.
+
 ## 0.5.0 (2026-12-06)
 
 ### New

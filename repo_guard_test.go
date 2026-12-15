@@ -77,6 +77,28 @@ func TestRepoAllowed(t *testing.T) {
 	if err := v.repoAllowed(ca("https://R0.example:443/n.xml", "rsync://x/m/")); err != nil { // 정규화하면 이미 센 것
 		t.Errorf("same repo again: %v", err)
 	}
+	// 상한을 넘어도 받은 적 있는 저장소는 받음 (새 저장소를 많이 내는 CA 가 정상 저장소를 밀어내지 못함, 12-15)
+	f, err := newFetcher(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Fetch = f
+	known := "https://known.example/n.xml"
+	_, st := rrdpPaths(f.CacheDir, known)
+	if err := saveRRDPState(st, &rrdpState{Notify: known, Session: "s", Serial: 1, LastSuccess: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.repoAllowed(ca(known, "rsync://x/m/")); err != nil {
+		t.Errorf("known repo over max: %v", err)
+	}
+	os.MkdirAll(rsyncDir(f.CacheDir, "rsync://known.example/mod"), 0755)
+	if err := v.repoAllowed(ca("", "rsync://known.example/mod/a/")); err != nil {
+		t.Errorf("known rsync module over max: %v", err)
+	}
+	if err := v.repoAllowed(ca("https://new.example/n.xml", "rsync://x/m/")); err == nil {
+		t.Error("new repo over max accepted")
+	}
+	v.Fetch = nil
 	other := &caCtx{TA: "apnic", Cert: &rpkiCert{Notify: "https://x.example/n.xml"}}
 	if err := v.repoAllowed(other); err != nil { // TA 마다 따로
 		t.Errorf("other TA: %v", err)

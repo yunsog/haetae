@@ -6,9 +6,11 @@ package main
 //
 // 믿을 수 없는 CA 가 인증서에 적은 저장소 주소로 해태를 오래 붙잡거나 디스크를 채우지 못하게 함.
 //   canonicalNotify : notify URI 정규화. 모양만 다른 같은 저장소 (?1 ?2, 대문자 호스트, :443) 를 한 번만 받음
-//   maxReposPerTA   : TA 하나 아래 서로 다른 저장소 수 상한 (validator.repoAllowed, validate.go)
+//   maxReposPerTA   : TA 하나 아래 서로 다른 저장소 수 상한 (validator.repoAllowed, validate.go).
+//                     상한을 넘어도 받은 적 있는 저장소 (knownRepo) 는 받음 = 새 저장소를 많이 내는 CA 가 정상 저장소를 밀어내지 못함
 //   회차 기한       : fetch.deadline 이 지나면 남은 저장소는 받지 않고 직전 데이터로 (A2)
-//   디스크          : 캐시 파일 시스템의 남은 양이 minFreeDisk 아래면 새 저장소를 받지 않음
+//   디스크          : 캐시 파일 시스템의 남은 바이트가 minFreeDisk, 남은 inode 가 minFreeInodes 아래면 새 저장소를 받지 않음
+//                     (빈 폴더 수백만 개로 inode 만 채우는 저장소 : rpkiller 논문. 회차 시작 + 새 저장소를 받기 직전에 다시 봄)
 //   cleanRepos      : 오래 안 쓴 rrdp/ rsync/ 폴더를 지움 (모든 TA 가 끝까지 돈 회차만)
 
 import (
@@ -30,7 +32,25 @@ const (
 	repoKeepUnused = 72 * time.Hour
 	// 캐시 파일 시스템에 이만큼 남지 않으면 새 저장소 (받은 적 없는 것) 는 받지 않음. 이미 받는 저장소는 그대로
 	minFreeDisk = 10 << 30
+	// 남은 inode 가 이보다 적으면 같음 (inode 수를 모르는 파일 시스템 = btrfs 등은 안 봄). 2026-12 운영 = 1 억 개 남음
+	minFreeInodes = 1000000
 )
+
+// knownRepo : 받은 적 있는 저장소인지 (key = "rrdp <notify>" / "rsync <모듈>", validator.repoAllowed 의 열쇠).
+// RRDP = 상태 파일 (마지막 성공이 있음), rsync = 모듈 폴더. 쓰지 않는 폴더는 cleanRepos 가 repoKeepUnused 뒤에 지움
+func (f *fetcher) knownRepo(key string) bool {
+	var p string
+	switch {
+	case strings.HasPrefix(key, "rrdp "):
+		_, p = rrdpPaths(f.CacheDir, strings.TrimPrefix(key, "rrdp "))
+	case strings.HasPrefix(key, "rsync "):
+		p = rsyncDir(f.CacheDir, strings.TrimPrefix(key, "rsync "))
+	default:
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
 
 var (
 	errRunDeadline = errors.New("not fetched: run deadline passed (using previous data)")
@@ -104,12 +124,38 @@ func freeDisk(dir string) int64 {
 	return int64(st.Bavail) * int64(st.Bsize)
 }
 
+// freeInodes : dir 이 있는 파일 시스템의 남은 inode 수. 모르면 (inode 수가 0 으로 오는 파일 시스템) -1
+func freeInodes(dir string) int64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil || st.Files == 0 {
+		return -1
+	}
+	return int64(st.Ffree)
+}
+
+// diskLow : 남은 바이트 또는 inode 가 모자란지 (지금 바로 봄, Statfs 한 번이라 싸다)
+func diskLow(dir string) (low bool, free, inodes int64) {
+	free, inodes = freeDisk(dir), freeInodes(dir)
+	return (free >= 0 && free < minFreeDisk) || (inodes >= 0 && inodes < minFreeInodes), free, inodes
+}
+
+// lowNow : 새 저장소를 받지 않을 만큼 모자란지. 회차 시작 때 정한 LowDisk 에 더해 받기 직전에 다시 봄
+// (한 회차 안에서 앞의 저장소가 inode 를 다 쓰면 뒤의 새 저장소부터 막음)
+func (f *fetcher) lowNow() bool {
+	if f.LowDisk {
+		return true
+	}
+	low, _, _ := diskLow(f.CacheDir)
+	return low
+}
+
 // checkDisk : 회차 시작 때 남은 양을 보고 LowDisk 를 정함 (모자라면 경고 한 줄)
 func (f *fetcher) checkDisk() {
-	free := freeDisk(f.CacheDir)
-	f.LowDisk = free >= 0 && free < minFreeDisk
-	if f.LowDisk {
-		f.logf("WARNING low disk: %d MB free under %s (< %d MB), new repositories are not fetched", free>>20, f.CacheDir, minFreeDisk>>20)
+	low, free, inodes := diskLow(f.CacheDir)
+	f.LowDisk = low
+	if low {
+		f.logf("WARNING low disk: %d MB free, %d inodes free under %s (< %d MB or < %d inodes), new repositories are not fetched",
+			free>>20, inodes, f.CacheDir, minFreeDisk>>20, minFreeInodes)
 	}
 }
 

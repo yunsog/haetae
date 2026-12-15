@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"net/netip"
 	"os"
 	"path"
@@ -49,7 +50,8 @@ type caCtx struct {
 	NotBef  time.Time // 위 체인에서 가장 늦은 시작 (인증서 notBefore, manifest / CRL thisUpdate)
 	Stale   time.Time // 위 체인의 manifest / CRL nextUpdate 중 가장 이른 것
 
-	ccr *ccrMft // 이 CA 의 manifest (CCR, ccr.go). processCA 가 채움, 아래 CA 의 SKI 를 processCert 가 더함
+	ccr  *ccrMft // 이 CA 의 manifest (CCR, ccr.go). processCA 가 채움, 아래 CA 의 SKI 를 processCert 가 더함
+	memo string  // 객체 기억 열쇠 앞부분 (objmemo.go, "" = 기억 안 함)
 }
 
 // chainTimes : CA 하나 아래 객체에 물려주는 체인 시각 (jsonext 의 chainValidity / stale)
@@ -145,6 +147,9 @@ type validator struct {
 	failedTA  []string
 	caBySKI   map[string][]*caRecord     // KeepCAs 일 때만
 	ppShares  map[string]*ppShare        // ppShareKey -> 같은 publication point 를 가리킨 경로들 (ppshare.go)
+	ppRes     map[string]*resSeen        // ppResKey -> 같은 publication point + 같은 자원으로 처리한 경로 (ppshare.go)
+	keyPaths  map[string]int             // issuerKey -> 들어온 CA 경로 수 (objmemo.go)
+	objMemo   map[string]*objCheck       // 같은 키의 경로가 둘 이상일 때 객체마다 경로와 무관한 결과 (objmemo.go)
 	taRepos   map[string]map[string]bool // TA -> 이번 회차에 쓴 저장소 열쇠 (maxReposPerTA, repo_guard.go)
 
 	ppBudget *byteBudget // 동시에 메모리에 올린 publication point 바이트 (maxPPInFlight)
@@ -205,6 +210,8 @@ func newValidator(cacheDir string, now time.Time, workers int) *validator {
 		mftNames:  map[[32]byte]string{},
 		validLock: map[string]*sync.Mutex{},
 		taRepos:   map[string]map[string]bool{},
+		keyPaths:  map[string]int{},
+		objMemo:   map[string]*objCheck{},
 		ppBudget:  newByteBudget(maxPPInFlight),
 		count:     map[string]int{},
 		warnEx:    map[string][]string{},
@@ -304,8 +311,10 @@ func (v *validator) repoAllowed(ctx *caCtx) error {
 		v.taRepos[ctx.TA] = set
 	}
 	if !set[key] {
-		if len(set) >= maxReposPerTA {
-			return fmt.Errorf("too many repositories under TA %s (max %d)", ctx.TA, maxReposPerTA)
+		// 상한은 처음 보는 저장소에만 (12-15) : 전에는 먼저 온 순서라 한 CA 가 자식 CA 로 새 저장소를 상한만큼 내면
+		// 뒤에 처리되는 정상 저장소가 거부됨 (VRP 가 빠짐). 받은 적 있는 저장소 (repo_guard.go knownRepo) 는 늘 받음
+		if len(set) >= maxReposPerTA && (v.Fetch == nil || !v.Fetch.knownRepo(key)) {
+			return fmt.Errorf("too many repositories under TA %s (max %d new)", ctx.TA, maxReposPerTA)
 		}
 		set[key] = true
 	}
@@ -330,11 +339,17 @@ func (v *validator) warn(what, detail string) {
 	v.mu.Unlock()
 }
 
+// warnStrict : 이름 형식 위반 (-strict 를 켜면 거부될 인증서, 인증서마다 1 번). 개수는 history 의 strict_violations
+const warnStrict = "strict violation"
+
 // warnSKI : 확인을 통과한 인증서의 SKI 가 키 해시가 아니면 경고 (거부는 보류, 11-02 사용자 : 적용하고 지켜봄).
 // 프로파일과 다른 점 (c.Warns, cert.go) 도 같이 경고 : 거부는 아직 안 함, 개수를 보고 정함
 func (v *validator) warnSKI(c *rpkiCert, uri string) {
 	if c.SKIBad {
 		v.warn("SKI is not SHA-1 of public key", uri)
+	}
+	if c.NameViol {
+		v.warn(warnStrict, uri)
 	}
 	for _, w := range c.Warns {
 		v.warn("profile: "+w, uri)
@@ -406,9 +421,10 @@ func (v *validator) rejectSum(typ, uri, ta, parent string, err error, sum any) {
 
 // rejectFull : 거부 한 줄. raw / nb / na 가 있으면 sha256 / notBefore / notAfter 도 (0 = 칸 없음)
 func (v *validator) rejectFull(typ, uri, ta, parent string, err error, raw []byte, nb, na time.Time, sum any) {
+	h := objHash(raw) // 잠금 밖에서 (모든 경로가 기다리지 않게)
 	v.mu.Lock()
 	v.count[typ+" rejected"]++
-	v.objects = append(v.objects, objInfo{Type: typ, URI: uri, SHA256: objHash(raw), TA: ta, Parent: parent,
+	v.objects = append(v.objects, objInfo{Type: typ, URI: uri, SHA256: h, TA: ta, Parent: parent,
 		NotBefore: nb, NotAfter: na, Status: "rejected", Reason: publicMsg(err.Error(), v.CacheDir), Summary: sum})
 	v.mu.Unlock()
 }
@@ -422,9 +438,10 @@ func objHash(raw []byte) string {
 }
 
 func (v *validator) valid(typ, uri, ta, parent string, raw []byte, nb, na time.Time, summary any) {
+	h := objHash(raw)
 	v.mu.Lock()
 	v.count[typ+" valid"]++
-	v.objects = append(v.objects, objInfo{Type: typ, URI: uri, SHA256: objHash(raw), TA: ta, Parent: parent,
+	v.objects = append(v.objects, objInfo{Type: typ, URI: uri, SHA256: h, TA: ta, Parent: parent,
 		NotBefore: nb, NotAfter: na, Status: "valid", Summary: summary})
 	v.mu.Unlock()
 }
@@ -559,6 +576,7 @@ type mftEntry struct {
 	Name string
 	URI  string
 	Data []byte
+	Hash [32]byte // manifest 의 sha256 (Data 와 맞는 것을 확인함)
 }
 
 func (v *validator) processCA(ctx caCtx) {
@@ -581,6 +599,11 @@ func (v *validator) processCA(ctx caCtx) {
 		v.warn("duplicate CA (same certificate and resources)", ctx.URI)
 		return
 	}
+	if v.sameResources(&ctx) {
+		v.warn("publication point already processed with the same resources, skipped", ctx.URI)
+		return
+	}
+	v.notePath(c)
 
 	// 같은 publication point 를 가리키는 다른 CA 인증서가 이미 둘 이상이면 2 번째가 만든 색인으로 (ppshare.go)
 	sh, n := v.sharePP(&ctx)
@@ -616,14 +639,17 @@ func (v *validator) processCA(ctx caCtx) {
 	if n == 2 {
 		building = newPPIndex(pp, fallback)
 	}
+	ctx.memo = v.memoPrefix(c, pp.crl, pp.crlURI)
+	var ms memoStat
 	for i, f := range pp.files {
 		var note *ppFile
 		if building != nil {
 			note = &building.files[i]
 		}
 		ext := strings.TrimPrefix(filepath.Ext(f.Name), ".")
-		v.processFile(&ctx, pp.crl, pp.crlURI, f, ext, ch, note)
+		ms.add(v.processFile(&ctx, pp.crl, pp.crlURI, f, ext, ch, note))
 	}
+	v.memoWarn(&ctx, ms, len(pp.files))
 	ix = building // 끝까지 처리했을 때만 색인을 내놓음
 }
 
@@ -644,7 +670,7 @@ func (v *validator) caStart(ctx *caCtx, mft *rpkiManifest, mftDER []byte, crl *r
 	if fallback {
 		mftSum["fallback"] = true // 새것이 틀려 직전 정상본으로 검증
 	}
-	v.valid("mft", c.Manifest, ctx.TA, ctx.URI, nil, mft.ThisUpdate, mft.NextUpdate, mftSum)
+	v.valid("mft", c.Manifest, ctx.TA, ctx.URI, mftDER, mft.ThisUpdate, mft.NextUpdate, mftSum)
 	v.valid("crl", crlURI, ctx.TA, ctx.URI, crl.X509.Raw, crl.ThisUpdate, crl.NextUpdate,
 		map[string]any{"revoked": len(crl.Revoked)})
 }
@@ -658,20 +684,52 @@ func (v *validator) chainOf(ctx *caCtx, mft *rpkiManifest, crl *rpkiCRL) chainTi
 	}
 }
 
-// processFile : 나열된 파일 하나 (종류별로). note = 색인을 만드는 중이면 그 파일 칸 (ppshare.go), 아니면 nil
-func (v *validator) processFile(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEntry, ext string, ch chainTimes, note *ppFile) {
+// processFile : 나열된 파일 하나 (종류별로). note = 색인을 만드는 중이면 그 파일 칸 (ppshare.go), 아니면 nil.
+// 돌려주는 값 = 같은 키의 다른 경로에서 본 객체였는지 (objmemo.go, 부른 쪽이 CA 마다 한 줄로 묶음)
+func (v *validator) processFile(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEntry, ext string, ch chainTimes, note *ppFile) (seen memoSeen) {
 	v.safeFile(ctx, f, ext, func() {
 		switch ext {
 		case "crl":
 			// processCA 가 처리
-		case "cer":
-			v.processCert(ctx, crl, crlURI, f, ch, note)
-		case "roa", "asa", "spl", "gbr", "tak":
-			v.processSigned(ctx, crl, crlURI, f, ext, ch, note)
+		case "cer", "roa", "asa", "spl", "gbr", "tak":
+			seen = v.processObject(ctx, crl, crlURI, f, ext, ch, note)
 		default:
 			v.inc("unknown file type " + ext)
 		}
 	})
+	return seen
+}
+
+// processObject : 인증서 / 서명 객체 하나. 기억이 켜진 경로 (ctx.memo) 면 같은 키의 다른 경로가 본 결과를 다시 씀
+func (v *validator) processObject(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEntry, ext string, ch chainTimes, note *ppFile) memoSeen {
+	var mk string
+	var m *objCheck
+	fresh, index := false, note
+	seen := memoNew
+	if ctx.memo != "" {
+		mk, m = v.memoFor(ctx, f, ext)
+		if m != nil {
+			note.copyNote(&m.file)
+			if !m.file.relevant(ctx) {
+				return memoSkipped
+			}
+			seen = memoRepeat
+		} else {
+			// 처음 보는 객체 : 처리하면서 결과를 적음 (경로와 무관한 검사를 통과하면 noteCert / noteSigned 가 skip 을 풂)
+			m, fresh = &objCheck{file: ppFile{skip: true}}, true
+			note = &m.file
+		}
+	}
+	if ext == "cer" {
+		v.processCert(ctx, crl, crlURI, f, ch, note, m)
+	} else {
+		v.processSigned(ctx, crl, crlURI, f, ext, ch, note, m, seen == memoRepeat)
+	}
+	if fresh { // panic 이면 여기 오지 않음 = 적지 않음 (다음 경로가 다시 처리)
+		index.copyNote(&m.file)
+		v.memoPut(mk, m)
+	}
+	return seen
 }
 
 // caSeenKey : seenCA 열쇠 = sha256(인증서 DER, 0, inherit 를 푼 IPv4 / IPv6 / AS 자원)
@@ -679,6 +737,14 @@ func caSeenKey(c *rpkiCert, ips ipResources, as asResources) [32]byte {
 	h := sha256.New()
 	h.Write(c.X509.Raw)
 	h.Write([]byte{0})
+	writeResources(h, ips, as)
+	var k [32]byte
+	h.Sum(k[:0])
+	return k
+}
+
+// writeResources : 실제 자원 (IPv4 / IPv6 / AS) 을 해시에 (caSeenKey, ppResKey)
+func writeResources(h hash.Hash, ips ipResources, as asResources) {
 	for _, f := range []ipFamily{ips.V4, ips.V6} {
 		h.Write([]byte{'f', b2i(f.Present)})
 		for _, r := range f.Ranges {
@@ -690,9 +756,6 @@ func caSeenKey(c *rpkiCert, ips ipResources, as asResources) [32]byte {
 	for _, r := range as.Ranges {
 		h.Write(binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, r.Min), r.Max))
 	}
-	var k [32]byte
-	h.Sum(k[:0])
-	return k
 }
 
 func b2i(b bool) byte {
@@ -912,7 +975,7 @@ func (v *validator) loadPublicationPoint(ctx *caCtx, at func(uri string) (string
 		if sha256.Sum256(data) != mf.Hash {
 			return nil, fmt.Errorf("listed file %s: hash mismatch", mf.Name)
 		}
-		files = append(files, mftEntry{mf.Name, uri, data})
+		files = append(files, mftEntry{mf.Name, uri, data, mf.Hash})
 		if strings.HasSuffix(mf.Name, ".crl") {
 			if crlEntry != nil {
 				return nil, fmt.Errorf("more than one CRL")
@@ -965,11 +1028,22 @@ func readObject(p string) ([]byte, error) {
 
 // ---- 자식 인증서 (.cer) ----
 
-func (v *validator) processCert(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEntry, ch chainTimes, note *ppFile) {
-	c, err := parseCert(f.Data, false)
-	if err == nil {
-		err = v.checkIssued(ctx, crl, crlURI, c)
+// processCert : m = 객체 기억 (objmemo.go, nil = 안 함). 기억에 결과가 있으면 파싱 / 발급 확인을 건너뜀
+func (v *validator) processCert(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEntry, ch chainTimes, note *ppFile, m *objCheck) {
+	var cc *certCheck
+	if m != nil {
+		cc = m.cert
 	}
+	if cc == nil {
+		cc = &certCheck{}
+		if cc.c, cc.err = parseCert(f.Data, false); cc.err == nil {
+			cc.err = v.checkIssued(ctx, crl, crlURI, cc.c)
+		}
+		if m != nil {
+			m.cert = cc
+		}
+	}
+	c, err := cc.c, cc.err
 	if err == nil {
 		note.noteCert(c) // 여기까지가 경로와 무관한 검사
 	}
@@ -1029,55 +1103,68 @@ func (v *validator) processCert(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEn
 
 // ---- 서명 객체 ----
 
-func (v *validator) processSigned(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEntry, ext string, ch chainTimes, note *ppFile) {
-	var so *signedObject
-	var summary any
+// checkSigned : 서명 객체의 경로와 무관한 검사 (종류별 파싱 + EE 가 이 CA 가 낸 것인지)
+func (v *validator) checkSigned(ctx *caCtx, crl *rpkiCRL, crlURI string, data []byte, ext string) *signedCheck {
+	sc := &signedCheck{}
 	var err error
-	var roa *rpkiROA
-	var aspa *rpkiASPA
-	var tak *rpkiTAK
-
 	switch ext {
 	case "roa":
-		if roa, err = parseROA(f.Data); err == nil {
-			so = roa.signedObject
+		if sc.roa, err = parseROA(data); err == nil {
+			sc.so = sc.roa.signedObject
 		}
 	case "asa":
-		if aspa, err = parseASPA(f.Data); err == nil {
-			so = aspa.signedObject
-			summary = map[string]any{"customer": aspa.Customer, "providers": aspa.Providers}
+		if sc.aspa, err = parseASPA(data); err == nil {
+			sc.so = sc.aspa.signedObject
+			sc.summary = map[string]any{"customer": sc.aspa.Customer, "providers": sc.aspa.Providers}
 		}
 	case "spl":
 		var s *rpkiSPL
-		if s, err = parseSPL(f.Data); err == nil {
-			so = s.signedObject
-			summary = map[string]any{"asn": s.ASN, "prefixes": s.Prefixes}
+		if s, err = parseSPL(data); err == nil {
+			sc.so = s.signedObject
+			sc.summary = map[string]any{"asn": s.ASN, "prefixes": s.Prefixes}
 		}
 	case "gbr":
 		var g *rpkiGBR
-		if g, err = parseGBR(f.Data); err == nil {
-			so = g.signedObject
-			summary = map[string]any{"vcard": g.Props, "warnings": g.Warn}
+		if g, err = parseGBR(data); err == nil {
+			sc.so = g.signedObject
+			sc.summary = map[string]any{"vcard": g.Props, "warnings": g.Warn}
 		}
 	case "tak":
-		if tak, err = parseTAK(f.Data); err == nil {
-			so = tak.signedObject
-			s := map[string]any{"current": fmt.Sprintf("%X", tak.Current.SKI)}
-			if tak.Predecessor != nil {
-				s["predecessor"] = fmt.Sprintf("%X", tak.Predecessor.SKI)
+		if sc.tak, err = parseTAK(data); err == nil {
+			sc.so = sc.tak.signedObject
+			t := map[string]any{"current": fmt.Sprintf("%X", sc.tak.Current.SKI)}
+			if sc.tak.Predecessor != nil {
+				t["predecessor"] = fmt.Sprintf("%X", sc.tak.Predecessor.SKI)
 			}
-			if tak.Successor != nil {
-				s["successor"] = fmt.Sprintf("%X", tak.Successor.SKI)
+			if sc.tak.Successor != nil {
+				t["successor"] = fmt.Sprintf("%X", sc.tak.Successor.SKI)
 			}
-			summary = s
+			sc.summary = t
 		}
 	}
-
-	// EE 인증서 = CA 가 낸 것인지, 자원
-	var ips ipResources
 	if err == nil {
-		err = v.checkIssued(ctx, crl, crlURI, so.EE)
+		err = v.checkIssued(ctx, crl, crlURI, sc.so.EE)
 	}
+	sc.err = err
+	return sc
+}
+
+// processSigned : m = 객체 기억 (objmemo.go, nil = 안 함). 기억에 결과가 있으면 파싱 / EE 발급 확인을 건너뜀.
+// repeat = 같은 키의 다른 경로가 이미 정상으로 처리한 객체 : VRP / ASPA 는 이 경로로도 넣고 객체 기록 (objects) 은 남기지 않음
+func (v *validator) processSigned(ctx *caCtx, crl *rpkiCRL, crlURI string, f mftEntry, ext string, ch chainTimes, note *ppFile, m *objCheck, repeat bool) {
+	var sc *signedCheck
+	if m != nil {
+		sc = m.sig
+	}
+	if sc == nil {
+		sc = v.checkSigned(ctx, crl, crlURI, f.Data, ext)
+		if m != nil {
+			m.sig = sc
+		}
+	}
+	so, roa, aspa, tak, summary, err := sc.so, sc.roa, sc.aspa, sc.tak, sc.summary, sc.err
+
+	var ips ipResources
 	if err == nil {
 		note.noteSigned(so.EE, roa) // 여기까지가 경로와 무관한 검사
 		ips, _, err = resolveResources(so.EE, ctx)
@@ -1103,7 +1190,9 @@ func (v *validator) processSigned(ctx *caCtx, crl *rpkiCRL, crlURI string, f mft
 	exp := minTime(ch.Exp, ee.NotAfter)
 
 	v.addSigned(ctx, f, roa, aspa, ee, exp, ch, &summary)
-	v.valid(ext, f.URI, ctx.TA, ctx.URI, f.Data, ee.NotBefore, ee.NotAfter, summary)
+	if !repeat {
+		v.valid(ext, f.URI, ctx.TA, ctx.URI, f.Data, ee.NotBefore, ee.NotAfter, summary)
+	}
 }
 
 // rejectSigned : 거부된 서명 객체. 파싱이 됐으면 (so != nil) EE 유효 기간 / sha256 / summary 도 (11-21 장승 요청,

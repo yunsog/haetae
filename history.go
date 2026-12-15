@@ -44,6 +44,7 @@ type histRun struct {
 	Rejected    map[string]int `json:"rejected"`
 	ReposFailed int            `json:"repos_failed"` // 결과가 ok 가 아닌 저장소 수
 	Unsafe      int            `json:"unsafe_vrps"`
+	StrictViol  int            `json:"strict_violations"` // -strict 를 켜면 거부될 인증서 수 (끄면 센 값, 켜면 거부돼 0). 0.6.0 전 줄에는 없음 (0)
 	MB          int64          `json:"downloaded_mb"`
 	MemMB       int64          `json:"mem_mb"`
 }

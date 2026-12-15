@@ -577,6 +577,11 @@ func (d *daemon) handleObjects(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	rq, err := parseRevokedQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	total, out := 0, []*objInfo{}
 	for i := range view.Objects {
 		o := &view.Objects[i]
@@ -587,6 +592,12 @@ func (d *daemon) handleObjects(w http.ResponseWriter, r *http.Request) {
 			out = append(out, o)
 		}
 		total++
+	}
+	// uri= 로 정확히 하나를 물으면 상세 (파일 목록 / 폐기 목록 / EE / 이름) 를 더함 (objdetail.go)
+	if len(out) == 1 && out[0].URI == f.URIPrefix {
+		c := withDetail(out[0], d.objectDetail(view, out[0], rq))
+		writeJSON(w, map[string]any{"total": total, "offset": offset, "objects": []*objInfo{&c}})
+		return
 	}
 	writeJSON(w, map[string]any{"total": total, "offset": offset, "objects": out})
 }
@@ -668,6 +679,11 @@ func (d *daemon) handleCA(w http.ResponseWriter, r *http.Request) {
 		notify, _ := m["notify"].(string)
 		res["repository"], res["notify"] = repo, notify
 		res["repo_result"] = view.repoOf(notify, repo)
+	}
+	if o.Type == "cer" { // 인증서 이름 (issuer / subject 와 문자열 형식), 읽지 못하면 detail_error
+		for k, v := range d.objectDetail(view, o, revokedQuery{}) {
+			res[k] = v
+		}
 	}
 	children := []map[string]any{}
 	counts := map[string]int{}

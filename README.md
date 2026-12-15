@@ -9,7 +9,7 @@ result to routers over RTR and to other systems over an HTTP API.
 The name comes from the *haetae* (해태), a mythical guardian in Korean tradition
 that tells right from wrong. This one checks whether a route is telling the truth.
 
-Haetae 0.5.0 runs in a test deployment alongside other RPs, serving a test router
+Haetae 0.6.0 runs in a test deployment alongside other RPs, serving a test router
 over RTR. It is new software: please run it next to an established RP and compare
 before relying on it.
 
@@ -56,7 +56,7 @@ are identical to those of rpki-client 9.9.
 - **No dependencies** : Go standard library only.
 
 Drafts followed (revisions as of 2026-12-05; checked against the code on 2026-11-18, later revisions compared by their changes only):
-draft-ietf-sidrops-8210bis-31, aspa-profile-32, aspa-verification-32,
+draft-ietf-sidrops-8210bis-31, aspa-profile-32, aspa-verification-33,
 rpki-ccr-11, rpki-prefixlist-05, aspa-slurm-04,
 constraining-rpki-trust-anchors-02 and prefer-rrdp-02 (all `draft-ietf-sidrops-`).
 
@@ -75,10 +75,10 @@ Each [release](https://github.com/yunsog/haetae/releases) has static Linux
 binaries for amd64 and arm64 (no dependencies, the TALs are built in):
 
 ```
-curl -LO https://github.com/yunsog/haetae/releases/download/v0.5.0/haetae-0.5.0-linux-amd64
-curl -LO https://github.com/yunsog/haetae/releases/download/v0.5.0/SHA256SUMS
+curl -LO https://github.com/yunsog/haetae/releases/download/v0.6.0/haetae-0.6.0-linux-amd64
+curl -LO https://github.com/yunsog/haetae/releases/download/v0.6.0/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
-install -m 755 haetae-0.5.0-linux-amd64 haetae
+install -m 755 haetae-0.6.0-linux-amd64 haetae
 ```
 
 Haetae uses the `rsync` command as a fallback when RRDP fails (or set

@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -626,6 +627,9 @@ func (d *daemon) cycle() {
 			apply = false
 			ri.Reason += " (held)"
 		}
+	case prev != nil && vrpSurge(len(prev.VRPs), len(ps.VRPs)):
+		// 반영은 함 (경고만) : 한 접두어에 ROA 를 수없이 내는 식의 VRP 폭증을 알아채기 위함 (rpkiller 논문 ROA 과다 시험)
+		ri.Reason = fmt.Sprintf("WARNING VRP surge %d -> %d", len(prev.VRPs), len(ps.VRPs))
 	}
 	if apply {
 		d.applyMu.Lock() // SIGTERM 이 이 구간 (출력 + 집합 교체 + 저장) 이 끝나길 기다림
@@ -646,9 +650,13 @@ func (d *daemon) cycle() {
 		//    잠금 순서 = d.mu -> st.mu (current 와 같음)
 		d.mu.Lock()
 		dl, _ := d.st.update(ps)
+		oldView := d.view
 		d.view = view
 		d.mu.Unlock()
 		ri.Announced, ri.Withdrawn = len(dl.AnnVRP), len(dl.WdrVRP)
+		if why := explainWithdrawn(oldView, view, dl.WdrVRP, slices.Collect(maps.Keys(ri.PerTA))); why != "" {
+			log.Printf("WARNING withdrawn %d VRPs, by publication point (old source -> this run's manifest) :%s", len(dl.WdrVRP), why)
+		}
 		// 재시작 복원용 : 집합 + session / serial + delta 를 한 파일에 (반영할 때마다, 집합의 시각이 max-start-age 판단에 쓰임)
 		if err := saveState(filepath.Join(d.cfg.StateDir, "payload.gob"), d.st); err != nil {
 			log.Printf("state save: %v", err)
@@ -822,7 +830,7 @@ func (d *daemon) skipRun(ri *runInfo, reason string) {
 func newHistRun(ri *runInfo, serial uint32, repos []repoStatus) histRun {
 	h := histRun{Start: ri.Start, DurationS: int(ri.DurationS), Applied: ri.Applied, Reason: ri.Reason, Serial: serial,
 		VRPs: ri.VRPs, VRPsV4: ri.VRPsV4, VRPsV6: ri.VRPsV6, VAPs: ri.VAPs, Keys: ri.Keys, Announced: ri.Announced, Withdrawn: ri.Withdrawn,
-		PerTA: ri.PerTA, Rejected: map[string]int{}, Unsafe: ri.Unsafe, MB: ri.MB, MemMB: ri.MemMB}
+		PerTA: ri.PerTA, Rejected: map[string]int{}, Unsafe: ri.Unsafe, StrictViol: ri.Counts["warn: "+warnStrict], MB: ri.MB, MemMB: ri.MemMB}
 	for k, n := range ri.Counts {
 		if t, ok := strings.CutSuffix(k, " rejected"); ok {
 			h.Rejected[t] = n
@@ -835,3 +843,13 @@ func newHistRun(ri *runInfo, serial uint32, repos []repoStatus) histRun {
 	}
 	return h
 }
+
+// vrpSurge : 한 회차에 VRP 가 surgeWarn 비율 넘게 늘었는지 (직전이 작을 때의 흔들림은 surgeMin 아래라 거름)
+func vrpSurge(prev, cur int) bool {
+	return prev >= surgeMin && float64(cur) > float64(prev)*(1+surgeWarn)
+}
+
+const (
+	surgeWarn = 0.2   // 한 회차에 20 % 넘게 늘면 경고 (운영 약 100 만 개에서 보통 회차는 0.1 % 안팎)
+	surgeMin  = 10000 // 직전 VRP 가 이보다 적으면 비율이 의미 없어 경고 안 함
+)

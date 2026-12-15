@@ -106,6 +106,21 @@ func TestCheckNameForms(t *testing.T) {
 	if err := c.checkNameForms(x); err != nil || len(c.Warns) != 0 {
 		t.Errorf("strict 끔, CN 둘 : 여기서는 조용해야 함 : err=%v warns=%v", err, c.Warns)
 	}
+	// history strict_violations : 끄고도 위반 (CN 둘 / UTF8String) 은 NameViol, 정상은 아님. warnSKI 가 인증서마다 한 번 셈
+	if !c.NameViol {
+		t.Errorf("strict 끔, CN 둘 : NameViol 이어야 함")
+	}
+	ok, x := mk(good, good, kindCA)
+	ok.checkNameForms(x)
+	both, x := mk(utf8Issuer, utf8Issuer, kindEE) // issuer / subject 둘 다 위반이어도 1 건
+	both.checkNameForms(x)
+	v := &validator{count: map[string]int{}, warnEx: map[string][]string{}}
+	v.warnSKI(ok, "rsync://x/ok.cer")
+	v.warnSKI(c, "rsync://x/twocn.cer")
+	v.warnSKI(both, "rsync://x/both.roa")
+	if ok.NameViol || v.count["warn: "+warnStrict] != 2 {
+		t.Errorf("strict_violations : 정상 NameViol=%v, 센 값 %d (2 여야 함)", ok.NameViol, v.count["warn: "+warnStrict])
+	}
 
 	// 켬 : 발급자 위반 = 거부 (거부된 ROA 의 EE 인증서와 같은 모양)
 	strictNames.Store(true)
